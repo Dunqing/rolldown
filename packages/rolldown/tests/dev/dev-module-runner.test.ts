@@ -139,7 +139,7 @@ test(
         // The shape Vitest's mock hoisting produces: mocks first, then the imports as
         // `await import()`, so the mocks are registered before the modules run.
         'mocked.test.js': `
-          __mock('greet.js', () => ({ greet: (n) => 'mocked ' + n }));
+          __mock('greet.js', async () => ({ greet: (n) => 'mocked ' + n }));
           __mock('node:fs', () => ({ existsSync: () => 'fake' }));
           const { useBoth } = await import('./uses.js');
           const actual = __importActual('greet.js');
@@ -158,9 +158,20 @@ test(
 
     class MockingRunner extends ModuleRunner {
       mocks = new Map<string, () => any>();
+      prepared = new Map<string, any>();
+      beforeRunCalls: string[][] = [];
+      // Mock factories may be async: build their exports before the modules run.
+      override async beforeRun(ids: string[]) {
+        this.beforeRunCalls.push(ids);
+        for (const id of [...ids, ...this.externals.keys()]) {
+          const mock = this.mocks.get(id);
+          if (mock && !this.moduleCache.has(id)) this.prepared.set(id, await mock());
+        }
+      }
       override initModule(id: string) {
-        const mock = this.mocks.get(id);
-        if (mock && !this.moduleCache.has(id)) this.registerModule(id, { exports: mock() });
+        if (this.prepared.has(id) && !this.moduleCache.has(id)) {
+          this.registerModule(id, { exports: this.prepared.get(id) });
+        }
         return super.initModule(id);
       }
       importActual(id: string) {
@@ -186,5 +197,7 @@ test(
     expect(out).toEqual({ greeting: 'mocked m', exists: 'fake', actual: 'hello x' });
     // The test file's `await import()` is a lazy boundary: a second payload.
     expect(payloads).toHaveLength(2);
+    // `beforeRun` saw the modules of each graph before they ran.
+    expect(runner.beforeRunCalls).toEqual([['mocked.test.js'], ['uses.js', 'greet.js']]);
   },
 );

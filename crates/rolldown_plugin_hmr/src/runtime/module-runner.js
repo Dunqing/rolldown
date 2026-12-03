@@ -71,6 +71,65 @@ export class ModuleRunner extends DevRuntime {
     return exports;
   }
 
+  /** @type {Map<string, Promise<unknown>>} */
+  #loadingChunks = new Map();
+
+  /**
+   * Like `DevRuntime#requestLazy`, and `beforeRun` gets the modules that are about to run for
+   * the first time before any of them runs.
+   * @param {string} id
+   * @param {string} proxyModuleId
+   * @param {boolean | 0 | 1} [isNodeMode]
+   * @returns {Promise<any>}
+   * @override
+   */
+  async requestLazy(id, proxyModuleId, isNodeMode) {
+    if (!this.moduleCache.has(id) && !this.lazyRequests.has(id)) {
+      if (!this.isRunnableHere(id)) {
+        let loading = this.#loadingChunks.get(proxyModuleId);
+        if (!loading) {
+          loading = this.loadLazyChunk(proxyModuleId).finally(() =>
+            this.#loadingChunks.delete(proxyModuleId),
+          );
+          this.#loadingChunks.set(proxyModuleId, loading);
+        }
+        await loading;
+      }
+      await this.beforeRun(this.modulesToRun(id));
+    }
+    return super.requestLazy(id, proxyModuleId, isNodeMode);
+  }
+
+  /**
+   * The modules that running `id` runs for the first time: its static closure without the
+   * modules that ran already.
+   * @param {string} id
+   * @returns {string[]}
+   */
+  modulesToRun(id) {
+    const seen = new Set([id]);
+    const queue = [id];
+    for (const current of queue) {
+      if (this.moduleCache.has(current)) continue;
+      for (const dep of this.staticImports.get(current)?.edges ?? []) {
+        if (!seen.has(dep)) {
+          seen.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+    return queue.filter((current) => !this.moduleCache.has(current));
+  }
+
+  /**
+   * Called before the modules of `ids` run for the first time (after their payload arrived),
+   * so a subclass can prepare replacements asynchronously, for example mocks whose factories
+   * are async. `initModule` itself is synchronous.
+   * @param {string[]} _ids
+   * @returns {void | Promise<void>}
+   */
+  beforeRun(_ids) {}
+
   /**
    * @param {string} file
    */
