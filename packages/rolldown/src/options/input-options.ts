@@ -230,6 +230,13 @@ export type DevModeOptions =
        * @hidden not ready for public usage yet
        */
       moduleRunner?: boolean;
+      /**
+       * With `moduleRunner`: a module that, with everything it imports statically, has no side
+       * effects runs when one of its exports is first read, not when it is imported.
+       * @experimental
+       * @hidden not ready for public usage yet
+       */
+      lazyEvaluation?: boolean;
     };
 
 export type OptimizationOptions = {

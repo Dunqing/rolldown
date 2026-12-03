@@ -2548,6 +2548,7 @@ export interface BindingExperimentalDevModeOptions {
   lazy?: boolean
   hotUpdate?: boolean
   moduleRunner?: boolean
+  lazyEvaluation?: boolean
 }
 
 export interface BindingExperimentalOptions {

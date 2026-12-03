@@ -1117,6 +1117,13 @@
             "boolean",
             "null"
           ]
+        },
+        "lazyEvaluation": {
+          "description": "With `module_runner`: an import of a module that, with its whole static closure, has no side\neffects reads it through `__rolldown_runtime__.lazyExports(id)`, so the module runs when one\nof its exports is first read. See internal-docs/module-runner/design.md.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "additionalProperties": false

@@ -1101,6 +1101,14 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
           .dev_mode
           .as_ref()
           .is_some_and(|d| d.module_runner == Some(true)),
+        lazy_evaluation: self
+          .options
+          .experimental
+          .dev_mode
+          .as_ref()
+          .is_some_and(|d| d.lazy_evaluation == Some(true)),
+        deferrable: FxHashMap::default(),
+        stmt_infos: &self.cache.get_snapshot().stmt_infos,
       };
 
       traverse_mut(&mut finalizer, fields.allocator, fields.program, scoping, ());

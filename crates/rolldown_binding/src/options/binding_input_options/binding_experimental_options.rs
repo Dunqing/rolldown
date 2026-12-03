@@ -119,6 +119,7 @@ pub struct BindingExperimentalDevModeOptions {
   pub lazy: Option<bool>,
   pub hot_update: Option<bool>,
   pub module_runner: Option<bool>,
+  pub lazy_evaluation: Option<bool>,
 }
 
 impl From<BindingExperimentalDevModeOptions> for rolldown_common::DevModeOptions {
@@ -128,6 +129,7 @@ impl From<BindingExperimentalDevModeOptions> for rolldown_common::DevModeOptions
       lazy: value.lazy,
       hot_update: value.hot_update,
       module_runner: value.module_runner,
+      lazy_evaluation: value.lazy_evaluation,
     }
   }
 }
