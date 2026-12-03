@@ -88,7 +88,7 @@ impl<'ast> Traverse<'ast, ()> for HmrAstFinalizer<'_, 'ast> {
     let mut next_copy = 0;
     for dep in &self.dependencies {
       let module = &self.modules[*dep];
-      if module.as_normal().is_some() {
+      if module.as_normal().is_some() || self.module_runner {
         dependencies_init_fn_stmts.push(ast::Statement::new_expression_statement(
           SPAN,
           self.make_init_module_call(module),
@@ -101,7 +101,9 @@ impl<'ast> Traverse<'ast, ()> for HmrAstFinalizer<'_, 'ast> {
       initialized.insert(*dep);
       while let Some(source) = self.re_export_all_dependencies.get_index(next_copy) {
         let source_module = &self.modules[*source];
-        if source_module.as_normal().is_some() && !initialized.contains(source) {
+        if (source_module.as_normal().is_some() || self.module_runner)
+          && !initialized.contains(source)
+        {
           break;
         }
         dependencies_init_fn_stmts.push(self.create_re_export_call_stmt(source_module));
@@ -326,6 +328,14 @@ impl<'ast> Traverse<'ast, ()> for HmrAstFinalizer<'_, 'ast> {
     self.try_rewrite_dynamic_import(node);
     self.try_rewrite_require(node, ctx);
     self.rewrite_import_meta_hot(node);
+    // `import.meta` is visited before its parent: leave `import.meta.hot` to the rewrite above.
+    let is_hot_object = matches!(
+      ctx.parent(),
+      oxc_traverse::Ancestor::StaticMemberExpressionObject(member) if member.property().name == "hot"
+    );
+    if !is_hot_object {
+      self.rewrite_import_meta_for_module_runner(node);
+    }
   }
 
   fn exit_identifier_reference(

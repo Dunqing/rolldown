@@ -1019,10 +1019,11 @@ impl CacheHash for AssumeCacheableHooks {
 
 impl CacheHash for DevModeOptions {
   fn cache_hash(&self, h: &mut Xxh3) {
-    let Self { implement, lazy, hot_update } = self;
+    let Self { implement, lazy, hot_update, module_runner } = self;
     implement.cache_hash(h);
     lazy.cache_hash(h);
     hot_update.cache_hash(h);
+    module_runner.cache_hash(h);
   }
 }
 

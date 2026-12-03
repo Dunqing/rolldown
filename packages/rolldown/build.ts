@@ -67,6 +67,10 @@ const commonRuntimeInputFile = nodePath.resolve(
   __dirname,
   '../../crates/rolldown_plugin_hmr/src/runtime/runtime-extra-dev-common.js',
 );
+const moduleRunnerInputFile = nodePath.resolve(
+  __dirname,
+  '../../crates/rolldown_plugin_hmr/src/runtime/module-runner.js',
+);
 const runtimeBaseInputFile = nodePath.resolve(
   __dirname,
   '../../crates/rolldown/src/runtime/runtime-base.js',
@@ -393,6 +397,20 @@ async function buildRuntimeEntry() {
   await build({
     input: { 'experimental-runtime': commonRuntimeInputFile },
     platform: 'neutral',
+    transform: {
+      inject: Object.fromEntries(helperNames.map((name) => [name, [runtimeBaseInputFile, name]])),
+    },
+    output: {
+      dir: buildMeta.buildOutputDir,
+      format: 'esm',
+      entryFileNames: '[name].mjs',
+    },
+  });
+  // The module runner runs in Node.js, so it is built on its own: the runtime entry above must
+  // stay free of imports, and a shared build would move `DevRuntime` into a common chunk.
+  await build({
+    input: { 'experimental-module-runner': moduleRunnerInputFile },
+    platform: 'node',
     transform: {
       inject: Object.fromEntries(helperNames.map((name) => [name, [runtimeBaseInputFile, name]])),
     },

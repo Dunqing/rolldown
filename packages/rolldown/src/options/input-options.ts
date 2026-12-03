@@ -222,6 +222,14 @@ export type DevModeOptions =
        * @default false
        */
       hotUpdate?: boolean;
+      /**
+       * Render lazy chunks for a module runner on a server runtime (Node.js) instead of a
+       * browser: externals load through the runtime registry, so a runner can replace them,
+       * and `import.meta` is created per module.
+       * @experimental
+       * @hidden not ready for public usage yet
+       */
+      moduleRunner?: boolean;
     };
 
 export type OptimizationOptions = {
