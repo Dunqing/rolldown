@@ -250,7 +250,7 @@ impl BindingDevEngine {
   /// `file`, an absolute path: `renderPatch` with the file's module as a lazy root. For the host
   /// only, never for a client request: the file must be in the module graph, but the engine reads
   /// the path the caller passes. `query` is the runner's have-set; a runner that does not know the
-  /// epoch yet leaves out `s`, and the answer gives it.
+  /// epoch yet leaves out `s`, and the answer gives it, with the output directory.
   #[napi]
   pub fn render_module_runner_entry<'env>(
     &self,
@@ -262,16 +262,20 @@ impl BindingDevEngine {
     let cwd = Arc::<Path>::clone(&self.cwd);
     spawn_boxed_future(env, async move {
       Ok(match inner.render_module_runner_entry(&file, &query).await {
-        Ok((HmrPullResponse::Payload(patch), epoch)) => {
-          Either::B(BindingModuleRunnerEntryResponse::Patch {
-            code: patch.code,
-            sourcemap: patch.sourcemap,
-            epoch,
-          })
-        }
-        Ok((HmrPullResponse::Reload { reason }, _)) => {
-          Either::B(BindingModuleRunnerEntryResponse::Reload { reason })
-        }
+        Ok(rolldown_dev::ModuleRunnerEntryResponse {
+          response: HmrPullResponse::Payload(patch),
+          epoch,
+          out_dir,
+        }) => Either::B(BindingModuleRunnerEntryResponse::Patch {
+          code: patch.code,
+          sourcemap: patch.sourcemap,
+          epoch,
+          out_dir,
+        }),
+        Ok(rolldown_dev::ModuleRunnerEntryResponse {
+          response: HmrPullResponse::Reload { reason },
+          ..
+        }) => Either::B(BindingModuleRunnerEntryResponse::Reload { reason }),
         Err(errors) => Either::A(BindingErrors::new(
           errors.iter().map(|diagnostic| to_binding_error(diagnostic, cwd.to_path_buf())).collect(),
         )),
@@ -334,6 +338,8 @@ pub enum BindingModuleRunnerEntryResponse {
     code: String,
     sourcemap: Option<String>,
     epoch: u32,
+    /// The absolute output directory, which the `sources` of `sourcemap` are relative to.
+    out_dir: String,
   },
   Reload {
     reason: String,

@@ -43,7 +43,7 @@ async function setup(
       platform: 'node',
       experimental: { devMode: { lazy: true, moduleRunner: true, ...devMode } },
     },
-    { dir: path.join(dir, 'dist') },
+    { dir: path.join(dir, 'dist'), sourcemap: true },
     {
       watch: getDevWatchOptionsForCi(),
       onHmrUpdates(result) {
@@ -99,6 +99,7 @@ test(
       onTestFinished,
     );
     (globalThis as any).__counterRuns = 0;
+    // `outDir` comes from the engine's first answer.
     const runner = new ModuleRunner({ transport, root: dir });
 
     const a = (await runner.import(path.join(dir, 'a.test.js'))).default;
@@ -108,6 +109,15 @@ test(
     expect(a.dirname).toBe(path.join(dir, 'nested'));
     expect(a.base).toBe('y.js');
     expect(a.runs).toBe(1);
+
+    // The payload's source map is kept under the file name the payload runs as, with sources
+    // relative to the output directory.
+    const file = [...runner.sourceMaps.keys()][0];
+    expect(path.dirname(file)).toBe(path.join(dir, 'dist'));
+    const { map } = runner.getSourceMap(file)!;
+    const sources = JSON.parse(map).sources.map((s: string) => path.resolve(path.dirname(file), s));
+    expect(sources).toContain(path.join(dir, 'greet.js'));
+    expect(sources).toContain(path.join(dir, 'a.test.js'));
 
     // One payload carries the whole static graph; externals load through the runtime.
     expect(payloads).toHaveLength(1);
@@ -201,7 +211,7 @@ test(
       ['a.test.js'],
       onTestFinished,
     );
-    const runner = new ModuleRunner({ transport, root: dir });
+    const runner = new ModuleRunner({ transport, root: dir, outDir: path.join(dir, 'dist') });
     const file = path.join(dir, 'a.test.js');
     expect((await runner.import(file)).default).toBe('hello a');
 
@@ -219,6 +229,13 @@ test(
     expect(payloads).toHaveLength(2);
     expect(payloads[1]).toMatch(/registerFactory\("greet\.js"/);
     expect(payloads[1]).not.toMatch(/registerFactory\("a\.test\.js"/);
+
+    // A payload's source map is kept while code from it can run: the first payload is released
+    // once its last factory is dropped and the modules it ran are evicted.
+    expect(runner.sourceMaps.size).toBe(2);
+    runner.reset();
+    runner.markStale(['a.test.js'], update.gen);
+    expect(runner.sourceMaps.size).toBe(1);
   },
 );
 

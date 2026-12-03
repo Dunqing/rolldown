@@ -1834,7 +1834,7 @@ export declare class BindingDevEngine {
    * `file`, an absolute path: `renderPatch` with the file's module as a lazy root. For the host
    * only, never for a client request: the file must be in the module graph, but the engine reads
    * the path the caller passes. `query` is the runner's have-set; a runner that does not know the
-   * epoch yet leaves out `s`, and the answer gives it.
+   * epoch yet leaves out `s`, and the answer gives it, with the output directory.
    */
   renderModuleRunnerEntry(file: string, query: string): Promise<BindingResult<BindingModuleRunnerEntryResponse>>
   close(): Promise<void>
@@ -3051,7 +3051,8 @@ export interface BindingModuleMetaEntry {
 
 /** `BindingPatchResponse` with the engine's epoch, for `renderModuleRunnerEntry`. */
 export type BindingModuleRunnerEntryResponse =
-  | { type: 'Patch'; code: string; sourcemap?: string; epoch: number }
+  | { type: 'Patch'; code: string; sourcemap?: string; epoch: number; /** The absolute output directory, which the `sources` of `sourcemap` are relative to. */
+  outDir: string }
   | { type: 'Reload'; reason: string }
 
 export interface BindingModules {

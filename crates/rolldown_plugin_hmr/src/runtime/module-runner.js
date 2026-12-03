@@ -20,11 +20,12 @@ import { DevRuntime } from './runtime-extra-dev-common.js';
  * @typedef {{ type: 'Patch', code: string, sourcemap?: string | null } | { type: 'Reload', reason: string }} ModuleRunnerPatchResponse
  * @typedef {{
  *   renderPatch(query: string): Promise<ModuleRunnerPatchResponse>,
- *   renderModuleRunnerEntry(file: string, query: string): Promise<ModuleRunnerPatchResponse & { epoch?: number }>,
+ *   renderModuleRunnerEntry(file: string, query: string): Promise<ModuleRunnerPatchResponse & { epoch?: number, outDir?: string }>,
  * }} ModuleRunnerTransport
  * @typedef {{
  *   transport: ModuleRunnerTransport,
  *   root?: string,
+ *   outDir?: string,
  * }} ModuleRunnerOptions
  */
 
@@ -39,6 +40,12 @@ export class ModuleRunner extends DevRuntime {
   transport;
   /** The `cwd` of the bundler: stable ids are relative to it. */
   root;
+  /**
+   * The bundler's output directory, which the `sources` of a payload's source map are relative
+   * to. Unless the host sets it, the runner takes it from the engine's first answer.
+   * @type {string | undefined}
+   */
+  outDir;
   /**
    * Externals loaded by `loadExternal`, by id. They live outside `moduleCache` so `reset()`
    * keeps them, like Node keeps its own module cache.
@@ -59,6 +66,11 @@ export class ModuleRunner extends DevRuntime {
   #entryFiles = new Map();
   /** @type {Map<string, Promise<unknown>>} */
   #entryPulls = new Map();
+  /**
+   * The file each pulled payload runs as, by its URL (the query, see `patchUrl`).
+   * @type {Map<string, string>}
+   */
+  #payloadFiles = new Map();
 
   /**
    * @param {ModuleRunnerOptions} options
@@ -67,7 +79,17 @@ export class ModuleRunner extends DevRuntime {
     super();
     this.transport = options.transport;
     this.root = options.root ?? process.cwd();
-    this.hooks = { createModuleHotContext: () => undefined, onModuleCacheRemoval: () => {} };
+    this.outDir = options.outDir;
+    this.hooks = {
+      createModuleHotContext: () => undefined,
+      onModuleCacheRemoval: () => {},
+      // Nothing from the payload can run any more, so no stack trace needs its map.
+      onPayloadReleased: (url) => {
+        const file = this.#payloadFiles.get(url);
+        this.#payloadFiles.delete(url);
+        if (file !== undefined) this.sourceMaps.delete(file);
+      },
+    };
     // The runner runs no build output, so it learns the generation from its first payload.
     this.knownGen = -1;
     // The query goes to the engine in process, so it has no URL length limit.
@@ -160,8 +182,9 @@ export class ModuleRunner extends DevRuntime {
     } else {
       params.delete(ENTRY_KEY);
       const entryResponse = await this.transport.renderModuleRunnerEntry(file, params.toString());
-      if (entryResponse.type === 'Patch' && this.epoch === undefined) {
-        this.epoch = entryResponse.epoch;
+      if (entryResponse.type === 'Patch') {
+        if (this.epoch === undefined) this.epoch = entryResponse.epoch;
+        this.outDir ??= entryResponse.outDir;
       }
       response = entryResponse;
     }
@@ -169,7 +192,13 @@ export class ModuleRunner extends DevRuntime {
       this.reloadNeeded(response.reason);
       return;
     }
-    await this.evaluatePayload(response.code);
+    // The engine prepares the map for `__rolldown_hmr_patch.js` in the output directory. The nonce
+    // tells payloads apart in stack traces and in `getSourceMap`.
+    const filename = `__rolldown_hmr_patch.js?n=${params.get('n') ?? ''}`;
+    if (response.sourcemap) {
+      this.#payloadFiles.set(url, nodePath.join(this.outDir ?? this.root, filename));
+    }
+    await this.evaluatePayload(response.code, filename, response.sourcemap ?? undefined);
   }
 
   /**
@@ -188,13 +217,41 @@ export class ModuleRunner extends DevRuntime {
    * strict mode here too.
    * @param {string} code
    * @param {string} [filename]
+   * @param {string} [map] the payload's source map (JSON), kept for `getSourceMap`
+   * @param {string} [dir] the directory `filename` and the map's sources are relative to
    */
-  evaluatePayload(code, filename = 'rolldown-module-runner-payload.js') {
+  evaluatePayload(
+    code,
+    filename = 'rolldown-module-runner-payload.js',
+    map,
+    dir = this.outDir ?? this.root,
+  ) {
+    const file = nodePath.join(dir, filename);
+    if (map) this.sourceMaps.set(file, map);
+    // The wrapper shares the payload's first line, which holds only `beginPayload`, so line and
+    // column positions in the module code match the source map.
     const fn = vm.runInThisContext(`(async function (__rolldown_runtime__) {'use strict';${code}\n})`, {
-      filename: nodePath.join(this.root, filename),
+      filename: file,
       importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
     });
     return fn(this);
+  }
+
+  /**
+   * Source maps of the evaluated payloads, by the file name their code runs under.
+   * @type {Map<string, string>}
+   */
+  sourceMaps = new Map();
+
+  /**
+   * The source map of a payload, for a stack trace mapper (for example Vite's
+   * `sourcemapInterceptor.retrieveSourceMap`): `{ url, map }` with `map` as JSON text.
+   * @param {string} file
+   * @returns {{ url: string, map: string } | null}
+   */
+  getSourceMap(file) {
+    const map = this.sourceMaps.get(file);
+    return map ? { url: file, map } : null;
   }
 
   /**

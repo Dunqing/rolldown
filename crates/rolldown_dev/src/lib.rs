@@ -9,7 +9,7 @@ mod watcher_event_handler;
 pub use {
   crate::{
     dev_context::BundlingFuture,
-    dev_engine::{BundleState, DevEngine},
+    dev_engine::{BundleState, DevEngine, ModuleRunnerEntryResponse},
     types::error_stage::ErrorStage,
   },
   rolldown::BundlerConfig,

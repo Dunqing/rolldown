@@ -333,18 +333,16 @@ impl DevEngine {
   /// module must be in the graph, as a lazy route (an `import()` of it) or as a module.
   ///
   /// A runner that does not know the epoch yet leaves out `s`. It then holds no module numbers,
-  /// and the query is read as of this engine's epoch. Returns the epoch with the answer.
+  /// and the query is read as of this engine's epoch. Returns the epoch with the answer, and the
+  /// output directory that the payload's sourcemap is prepared for.
   /// See internal-docs/module-runner/design.md.
   pub async fn render_module_runner_entry(
     &self,
     file: &str,
     query: &str,
-  ) -> BuildResult<(HmrPullResponse<HmrPatch>, u32)> {
-    let module_runner = self
-      .bundler
-      .lock()
-      .await
-      .options()
+  ) -> BuildResult<ModuleRunnerEntryResponse> {
+    let options = Arc::clone(self.bundler.lock().await.options());
+    let module_runner = options
       .experimental
       .dev_mode
       .as_ref()
@@ -360,7 +358,9 @@ impl DevEngine {
         .into(),
       );
     }
-    self.render_pull(query, Some(file)).await
+    let (response, epoch) = self.render_pull(query, Some(file)).await?;
+    let out_dir = options.cwd.join(&options.out_dir).to_string_lossy().into_owned();
+    Ok(ModuleRunnerEntryResponse { response, epoch, out_dir })
   }
 
   /// `render_patch`, and with `entry` the pull of a module runner (`render_module_runner_entry`).
@@ -619,6 +619,16 @@ fn random_epoch() -> u32 {
   let hash = std::collections::hash_map::RandomState::new().hash_one(now);
   // The default session has epoch 0, so never pick it.
   u32::try_from(hash >> 32).expect("the high half of a u64 fits in a u32").max(1)
+}
+
+/// The answer of `DevEngine::render_module_runner_entry`.
+pub struct ModuleRunnerEntryResponse {
+  pub response: HmrPullResponse<HmrPatch>,
+  /// The engine's epoch: the runner's later queries carry it.
+  pub epoch: u32,
+  /// The absolute output directory. The sourcemap of a payload is prepared for
+  /// `__rolldown_hmr_patch.js` in it.
+  pub out_dir: String,
 }
 
 /// The session number of the module of `file`, a module runner's entry. The module must be in
