@@ -37,7 +37,7 @@ async function setup(files: Record<string, string>, entries: string[], onFinishe
       platform: 'node',
       experimental: { devMode: { lazy: true, moduleRunner: true } },
     },
-    { dir: path.join(dir, 'dist') },
+    { dir: path.join(dir, 'dist'), sourcemap: true },
     { watch: getDevWatchOptionsForCi() },
   );
   onFinished(async () => {
@@ -51,7 +51,12 @@ async function setup(files: Record<string, string>, entries: string[], onFinishe
     async fetchPayload(proxyModuleId: string, clientId: string) {
       const out = await engine.compileEntry(proxyModuleId, clientId);
       payloads.push(out.code);
-      return { code: out.code, filename: out.filename };
+      return {
+        code: out.code,
+        filename: out.filename,
+        map: out.sourcemap,
+        dir: path.join(dir, 'dist'),
+      };
     },
     payloadDelivered: (filename: string) => engine.notifyPayloadDelivered(filename),
   };
@@ -93,6 +98,15 @@ test(
     expect(a.dirname).toBe(path.join(dir, 'nested'));
     expect(a.base).toBe('y.js');
     expect(a.runs).toBe(1);
+
+    // The payload's source map is kept under the file name the payload runs as, with sources
+    // relative to the output directory.
+    const file = [...runner.sourceMaps.keys()][0];
+    expect(path.dirname(file)).toBe(path.join(dir, 'dist'));
+    const { map } = runner.getSourceMap(file)!;
+    const sources = JSON.parse(map).sources.map((s: string) => path.resolve(path.dirname(file), s));
+    expect(sources).toContain(path.join(dir, 'greet.js'));
+    expect(sources).toContain(path.join(dir, 'a.test.js'));
 
     // One payload carries the whole static graph; externals load through the runtime.
     expect(payloads).toHaveLength(1);

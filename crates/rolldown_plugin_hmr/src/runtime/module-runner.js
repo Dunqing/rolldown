@@ -15,7 +15,9 @@ import vm from 'node:vm';
 import { DevRuntime } from './runtime-extra-dev-common.js';
 
 /**
- * @typedef {{ code: string, filename?: string }} ModuleRunnerPayload
+ * The payload's `filename` and the `sources` of its `map` are relative to `dir`, the directory the
+ * bundler would write the payload to (its `out_dir`); `dir` defaults to the root.
+ * @typedef {{ code: string, filename?: string, map?: string, dir?: string }} ModuleRunnerPayload
  * @typedef {{
  *   fetchPayload(proxyModuleId: string, clientId: string): Promise<ModuleRunnerPayload>,
  *   payloadDelivered?(filename: string): void | Promise<void>,
@@ -94,7 +96,7 @@ export class ModuleRunner extends DevRuntime {
    */
   async loadLazyChunk(proxyModuleId) {
     const payload = await this.transport.fetchPayload(proxyModuleId, this.clientId);
-    await this.evaluatePayload(payload.code, payload.filename);
+    await this.evaluatePayload(payload.code, payload.filename, payload.map, payload.dir);
     if (payload.filename) await this.transport.payloadDelivered?.(payload.filename);
     return undefined;
   }
@@ -104,13 +106,36 @@ export class ModuleRunner extends DevRuntime {
    * `registerFactory` registrations, run once.
    * @param {string} code
    * @param {string} [filename]
+   * @param {string} [map] the payload's source map (JSON), kept for `getSourceMap`
+   * @param {string} [dir] the directory `filename` and the map's sources are relative to
    */
-  evaluatePayload(code, filename = 'rolldown-module-runner-payload.js') {
+  evaluatePayload(code, filename = 'rolldown-module-runner-payload.js', map, dir = this.root) {
+    const file = nodePath.join(dir, filename);
+    if (map) this.sourceMaps.set(file, map);
+    // The wrapper shares the payload's first line, which holds only `registerGraph`, so line and
+    // column positions in the module code match the source map.
     const fn = vm.runInThisContext(`(async function (__rolldown_runtime__) {${code}\n})`, {
-      filename: nodePath.join(this.root, filename),
+      filename: file,
       importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
     });
     return fn(this);
+  }
+
+  /**
+   * Source maps of the evaluated payloads, by the file name their code runs under.
+   * @type {Map<string, string>}
+   */
+  sourceMaps = new Map();
+
+  /**
+   * The source map of a payload, for a stack trace mapper (for example Vite's
+   * `sourcemapInterceptor.retrieveSourceMap`): `{ url, map }` with `map` as JSON text.
+   * @param {string} file
+   * @returns {{ url: string, map: string } | null}
+   */
+  getSourceMap(file) {
+    const map = this.sourceMaps.get(file);
+    return map ? { url: file, map } : null;
   }
 
   /**
