@@ -270,3 +270,58 @@ test(
     ).rejects.toThrow(/needs `experimental.devMode.moduleRunner: true`/);
   },
 );
+
+test(
+  'lazy evaluation: a module whose static closure has no side effects runs on first read',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const { dir, ModuleRunner, transport, payloads, updates } = await setup(
+      {
+        'lazy.test.js': `
+          import { used } from './used.js';
+          import { unused } from './unused.js';
+          import { pure } from './imports-effect.js';
+          import './effect.js';
+          export const read = () => used;
+        `,
+        'used.js': `export const used = 'used';`,
+        'unused.js': `export const unused = 'unused';`,
+        // No side effects of its own, but it imports a module that has some.
+        'imports-effect.js': `import './effect.js'; export const pure = 1;`,
+        'effect.js': `globalThis.__effectRuns = (globalThis.__effectRuns ?? 0) + 1;`,
+      },
+      ['lazy.test.js'],
+      onTestFinished,
+      { lazyEvaluation: true },
+    );
+    (globalThis as any).__effectRuns = 0;
+    const runner = new ModuleRunner({ transport, root: dir });
+    const mod = await runner.import(path.join(dir, 'lazy.test.js'));
+
+    expect(payloads[0]).toContain('__rolldown_runtime__.lazyExports("used.js")');
+    expect(payloads[0]).toContain('__rolldown_runtime__.lazyExports("unused.js")');
+    expect(payloads[0]).toContain('__rolldown_runtime__.initModule("imports-effect.js")');
+    // Side effects run at import, in order.
+    expect((globalThis as any).__effectRuns).toBe(1);
+    expect(runner.isExecuted('effect.js')).toBe(true);
+    expect(runner.isExecuted('imports-effect.js')).toBe(true);
+    // Modules without side effects wait for their first read.
+    expect(runner.isExecuted('used.js')).toBe(false);
+    expect(runner.isExecuted('unused.js')).toBe(false);
+    expect(mod.read()).toBe('used');
+    expect(runner.isExecuted('used.js')).toBe(true);
+    expect(runner.isExecuted('unused.js')).toBe(false);
+
+    // The verdict reads the importee's closure, so it is part of the importer's render cache key:
+    // when a dep of `unused.js` gains side effects, a new runner gets `lazy.test.js` rendered
+    // again, although its own source did not change. (Debug builds also render every cache hit
+    // again and compare it.)
+    fs.writeFileSync(path.join(dir, 'unused.js'), `import './effect.js'; export const unused = 1;`);
+    await vi.waitFor(() => expect(updates.some((u) => u.type === 'Changed')).toBe(true), {
+      timeout: 10_000,
+    });
+    const fresh = new ModuleRunner({ transport, root: dir });
+    await fresh.import(path.join(dir, 'lazy.test.js'));
+    expect(payloads.at(-1)).toContain('__rolldown_runtime__.initModule("unused.js")');
+  },
+);

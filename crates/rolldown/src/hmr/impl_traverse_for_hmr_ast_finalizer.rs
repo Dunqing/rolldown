@@ -86,9 +86,17 @@ impl<'ast> Traverse<'ast, ()> for HmrAstFinalizer<'_, 'ast> {
     let mut dependencies_init_fn_stmts: Vec<ast::Statement<'ast>> = Vec::new();
     let mut initialized = FxHashSet::default();
     let mut next_copy = 0;
-    for dep in &self.dependencies {
+    let dependencies = self.dependencies.iter().copied().collect::<Vec<_>>();
+    for dep in &dependencies {
       let module = &self.modules[*dep];
-      if module.as_normal().is_some() || self.module_runner {
+      // A deferrable dep runs on first use (`lazyExports`), unless this module copies its
+      // exports with `export *`, which needs them now.
+      let deferred = module.as_normal().is_some_and(|importee| {
+        self.module.interop(importee).is_none()
+          && !self.re_export_all_dependencies.contains(dep)
+          && self.is_deferrable(*dep)
+      });
+      if (module.as_normal().is_some() || self.module_runner) && !deferred {
         dependencies_init_fn_stmts.push(ast::Statement::new_expression_statement(
           SPAN,
           self.make_init_module_call(module),

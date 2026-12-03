@@ -1,4 +1,5 @@
 use std::{
+  hash::{Hash, Hasher},
   ops::{Deref, DerefMut},
   path::Path,
   sync::Arc,
@@ -33,7 +34,7 @@ use crate::{
   SharedOptions, SharedResolver,
   bundler::HmrMergedModule,
   hmr::{
-    hmr_ast_finalizer::HmrAstFinalizer,
+    hmr_ast_finalizer::{HmrAstFinalizer, is_deferrable},
     module_graph_delta::{RowsSession, assign_payload_nums, render_register_graph_source},
     render_cache::{
       CachedFactorySource, HmrRenderCache, PayloadKey, RenderedFactory, render_inputs,
@@ -585,7 +586,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
 
     for (module_idx, factory) in rerendered_factories.into_iter().flatten() {
       let Module::Normal(module) = &self.module_table().modules[module_idx] else { continue };
-      let inputs = render_inputs(&self.module_table().modules, module);
+      let inputs = self.factory_inputs(module, &mut FxHashMap::default());
       let stable_id = module.stable_id.as_arc_str().clone();
       self.input.render_cache.insert(stable_id, generation, inputs, Arc::new(factory));
     }
@@ -867,6 +868,35 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
   /// No driver tail: the client walks its own graph, removes from its cache, and re-runs from
   /// the factory map. Importing the payload commits rows and factories, nothing more.
   ///
+  /// The render cache key inputs of the factory of `module`: `render_inputs`, and with lazy
+  /// evaluation the `is_deferrable` verdict of each static importee, which reads the importee's
+  /// whole closure. See internal-docs/module-runner/design.md.
+  fn factory_inputs(
+    &self,
+    module: &NormalModule,
+    deferrable: &mut FxHashMap<ModuleIdx, bool>,
+  ) -> u64 {
+    let modules = &self.module_table().modules;
+    let inputs = render_inputs(modules, module);
+    let lazy_evaluation = self.options.experimental.dev_mode.as_ref().is_some_and(|dev_mode| {
+      dev_mode.module_runner == Some(true) && dev_mode.lazy_evaluation == Some(true)
+    });
+    if !lazy_evaluation {
+      return inputs;
+    }
+    let stmt_infos = &self.cache.get_snapshot().stmt_infos;
+    let mut hasher = rustc_hash::FxHasher::default();
+    inputs.hash(&mut hasher);
+    for record in &module.import_records {
+      if let Some(importee) = record.resolved_module
+        && record.kind.is_static()
+      {
+        is_deferrable(modules, stmt_infos, deferrable, importee).hash(&mut hasher);
+      }
+    }
+    hasher.finish()
+  }
+
   /// The caller holds the bundler, so no stamp or merge runs while this renders, and `G` names
   /// the state of every module it renders. See internal-docs/hmr/design.md, principle 7 ("On the
   /// wire every number is a generation").
@@ -893,6 +923,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
         RowsSession::Payload(&session),
       );
       let modules = &self.module_table().modules;
+      let mut deferrable = FxHashMap::default();
       let plans = carried_modules
         .iter()
         .map(|module_idx| {
@@ -900,7 +931,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
           FactoryPlan {
             idx: *module_idx,
             stamp: session.render_time_stamp(module.stable_id.as_str()),
-            inputs: render_inputs(modules, module),
+            inputs: self.factory_inputs(module, &mut deferrable),
           }
         })
         .collect::<Vec<_>>();
@@ -1102,6 +1133,14 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
           .dev_mode
           .as_ref()
           .is_some_and(|d| d.module_runner == Some(true)),
+        lazy_evaluation: self
+          .options
+          .experimental
+          .dev_mode
+          .as_ref()
+          .is_some_and(|d| d.lazy_evaluation == Some(true)),
+        deferrable: FxHashMap::default(),
+        stmt_infos: &self.cache.get_snapshot().stmt_infos,
       };
 
       traverse_mut(&mut finalizer, fields.allocator, fields.program, scoping, ());

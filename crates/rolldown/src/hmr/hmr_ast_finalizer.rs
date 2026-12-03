@@ -38,6 +38,12 @@ pub struct HmrAstFinalizer<'me, 'ast> {
   /// `experimental.devMode.moduleRunner`: externals go through the runtime registry and
   /// `import.meta` is created per module. See internal-docs/module-runner/design.md.
   pub module_runner: bool,
+  /// `experimental.devMode.lazyEvaluation` (with `module_runner`).
+  pub lazy_evaluation: bool,
+  /// Memo of `is_deferrable`, for this render.
+  pub deferrable: FxHashMap<ModuleIdx, bool>,
+  /// The statements of every module, for `is_deferrable` when tree-shaking is off.
+  pub stmt_infos: &'me crate::type_alias::IndexStmtInfos,
 
   // --- Internal state
   /// For
@@ -433,6 +439,15 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
     }
   }
 
+  /// Lazy evaluation: whether an import of `start` may leave it to run on first use. See
+  /// `is_deferrable`.
+  pub fn is_deferrable(&mut self, start: ModuleIdx) -> bool {
+    if !(self.lazy_evaluation && self.module_runner) {
+      return false;
+    }
+    is_deferrable(self.modules, self.stmt_infos, &mut self.deferrable, start)
+  }
+
   /// `__rolldown_runtime__.<method>("<id>")`
   pub fn make_runtime_call_with_id(&self, method: &str, id: &str) -> ast::Expression<'ast> {
     Expression::new_call_with_arg(
@@ -489,6 +504,31 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
     // Use stable module ID for consistent runtime lookup
     let id = importee.stable_id.as_ref();
     let interop = self.module.interop(importee);
+    if interop.is_none() && self.is_deferrable(importee.idx) {
+      // var [binding_name] = __rolldown_runtime__.lazyExports(id);
+      // The module runs when one of its exports is first read. See `is_deferrable`.
+      let call_expr = self.make_runtime_call_with_id("lazyExports", id);
+      let stmt = Statement::new_variable_declaration(
+        span,
+        ast::VariableDeclarationKind::Var,
+        [ast::VariableDeclarator::new(
+          SPAN,
+          ast::BindingPattern::new_binding_identifier(
+            SPAN,
+            Str::from_str_in(binding_name, self),
+            self,
+          ),
+          None,
+          Some(call_expr),
+          false,
+          self,
+        )],
+        false,
+        self,
+      );
+      self.generated_load_exports_stmts.insert(importee.idx, stmt);
+      return;
+    }
     let call_expr = Expression::new_call_with_arg(
       Expression::new_member_access_expr("__rolldown_runtime__", "loadExports", self),
       ast::Expression::new_string_literal(SPAN, Str::from_str_in(id, self), None, self),
@@ -933,6 +973,77 @@ fn external_import_binding_name(importer_stable_id: &str, rec: u32, importee_rep
   }
   write!(name, "_{rec}_{importee_repr}").unwrap();
   name
+}
+
+/// Lazy evaluation: whether an import of `start` may leave it to run on first use. It may when
+/// no module in its static closure (`start` included) has side effects, is CommonJS, has
+/// top-level await, or has synthesized exports. Externals are loaded before the payload runs,
+/// so they never block it. Running such a module later, or never, changes nothing observable
+/// but the time it runs and the TDZ errors of a cycle.
+/// The verdict is part of the render cache key of an importer (`HmrStage::factory_inputs`),
+/// because it reads the whole closure. See internal-docs/module-runner/design.md.
+pub fn is_deferrable(
+  modules: &IndexModules,
+  stmt_infos: &crate::type_alias::IndexStmtInfos,
+  memo: &mut FxHashMap<ModuleIdx, bool>,
+  start: ModuleIdx,
+) -> bool {
+  if let Some(&known) = memo.get(&start) {
+    return known;
+  }
+  let mut seen = rustc_hash::FxHashSet::default();
+  seen.insert(start);
+  let mut stack = vec![start];
+  let mut deferrable = true;
+  while let Some(idx) = stack.pop() {
+    match memo.get(&idx) {
+      Some(true) => continue,
+      Some(false) => {
+        deferrable = false;
+        break;
+      }
+      None => {}
+    }
+    let Module::Normal(module) = &modules[idx] else { continue };
+    // With tree-shaking off (dev mode), modules are not analyzed: read their statements.
+    let has_side_effects = match module.side_effects {
+      rolldown_common::side_effects::DeterminedSideEffects::NoTreeshake => {
+        stmt_infos.get(idx).is_none_or(|stmt_infos| {
+          stmt_infos.iter().any(|stmt_info| {
+            stmt_info.eval_flags.contains(rolldown_common::StmtEvalFlags::UnknownSideEffect)
+          })
+        })
+      }
+      ref side_effects => side_effects.has_side_effects(),
+    };
+    if has_side_effects
+      || module.exports_kind.is_commonjs()
+      || module.ast_usage.contains(rolldown_common::EcmaModuleAstUsage::TopLevelAwait)
+      || module.meta.has_lazy_export()
+      || is_lazy_proxy(&module.id)
+    {
+      deferrable = false;
+      break;
+    }
+    for rec in &module.import_records {
+      if !rec.kind.is_static() {
+        continue;
+      }
+      if let Some(dep) = rec.resolved_module
+        && seen.insert(dep)
+      {
+        stack.push(dep);
+      }
+    }
+  }
+  if deferrable {
+    for idx in seen {
+      memo.insert(idx, true);
+    }
+  } else {
+    memo.insert(start, false);
+  }
+  deferrable
 }
 
 #[cfg(test)]

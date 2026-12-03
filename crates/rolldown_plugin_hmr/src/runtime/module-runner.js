@@ -302,6 +302,39 @@ export class ModuleRunner extends DevRuntime {
     return fn(this);
   }
 
+  /** @type {Map<string, object>} */
+  #lazyNamespaces = new Map();
+
+  /**
+   * Lazy evaluation (`experimental.devMode.lazyEvaluation`): the namespace of a module that runs
+   * when it is first read. Every read goes through `initModule`, so a module that `reset()` or a
+   * mock replaced is read from its current registration.
+   * @param {string} id
+   * @returns {object}
+   */
+  lazyExports(id) {
+    let namespace = this.#lazyNamespaces.get(id);
+    if (!namespace) {
+      const exportsOf = () => this.initModule(id);
+      namespace = new Proxy(Object.create(null), {
+        get: (_, key) => exportsOf()[key],
+        has: (_, key) => key in exportsOf(),
+        ownKeys: () => Reflect.ownKeys(exportsOf()),
+        getOwnPropertyDescriptor: (_, key) => {
+          const descriptor = Reflect.getOwnPropertyDescriptor(exportsOf(), key);
+          // The proxy target has none of these properties, so they must be configurable.
+          if (descriptor) descriptor.configurable = true;
+          return descriptor;
+        },
+        set: () => false,
+        defineProperty: () => false,
+        deleteProperty: () => false,
+      });
+      this.#lazyNamespaces.set(id, namespace);
+    }
+    return namespace;
+  }
+
   /**
    * Source maps of the evaluated payloads, by the file name their code runs under.
    * @type {Map<string, string>}

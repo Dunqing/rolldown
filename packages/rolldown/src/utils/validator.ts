@@ -665,6 +665,7 @@ function createSchemas() {
       lazy: v.optional(v.boolean()),
       hotUpdate: v.optional(v.boolean()),
       moduleRunner: v.optional(v.boolean()),
+      lazyEvaluation: v.optional(v.boolean()),
     }),
   ]);
   isTypeTrue<IsSchemaSubType<typeof DevModeSchema, DevModeOptions>>();

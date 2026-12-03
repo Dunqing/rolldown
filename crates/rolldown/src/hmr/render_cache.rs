@@ -62,7 +62,8 @@ pub struct PayloadKey {
   pub generation: u32,
   pub catch_up: Option<String>,
   pub rows: Option<String>,
-  /// The stable id, stamp and `render_inputs` hash of each factory, in payload order.
+  /// The stable id, stamp and inputs hash (`HmrStage::factory_inputs`) of each factory, in
+  /// payload order.
   pub factories: Vec<(ArcStr, u32, u64)>,
 }
 

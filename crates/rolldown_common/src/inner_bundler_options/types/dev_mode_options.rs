@@ -20,4 +20,8 @@ pub struct DevModeOptions {
   /// load through `__rolldown_runtime__.loadExternal` and the registry, and `import.meta` is
   /// created per module. See internal-docs/module-runner/design.md.
   pub module_runner: Option<bool>,
+  /// With `module_runner`: an import of a module that, with its whole static closure, has no side
+  /// effects reads it through `__rolldown_runtime__.lazyExports(id)`, so the module runs when one
+  /// of its exports is first read. See internal-docs/module-runner/design.md.
+  pub lazy_evaluation: Option<bool>,
 }
