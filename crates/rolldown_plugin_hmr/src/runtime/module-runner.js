@@ -112,6 +112,71 @@ export class ModuleRunner extends DevRuntime {
   }
 
   /**
+   * The pulls of `requestLazy` that are on the way, by the id they pull.
+   * @type {Map<string, Promise<void>>}
+   */
+  #lazyPulls = new Map();
+
+  /**
+   * Like `DevRuntime#requestLazy`, and `beforeRun` gets the modules that are about to run for
+   * the first time before any of them runs: the pull comes first, so the payload is in.
+   * @param {string} id
+   * @param {boolean | 0 | 1} [isNodeMode]
+   * @returns {Promise<any>}
+   * @override
+   */
+  async requestLazy(id, isNodeMode) {
+    if (!this.moduleCache.has(id) && !this.lazyRequests.has(id)) {
+      if (this.needsRequest(id) && this.nums.has(id)) {
+        let pulling = this.#lazyPulls.get(id);
+        if (!pulling) {
+          pulling = (async () => {
+            // As `DevRuntime#requestLazy`: a second pull describes the runner as it is now.
+            for (let pulls = 0; pulls < 2 && this.needsRequest(id); pulls++) {
+              this.throwIfReloadNeeded();
+              await this.pullPatch(new Set(), new Set([id]));
+            }
+          })().finally(() => this.#lazyPulls.delete(id));
+          this.#lazyPulls.set(id, pulling);
+        }
+        await pulling;
+      }
+      await this.beforeRun(this.modulesToRun(id));
+    }
+    return super.requestLazy(id, isNodeMode);
+  }
+
+  /**
+   * The modules that running `id` runs for the first time: its static closure without the
+   * modules that ran already.
+   * @param {string} id
+   * @returns {string[]}
+   */
+  modulesToRun(id) {
+    const seen = new Set([id]);
+    const queue = [id];
+    for (const current of queue) {
+      if (this.moduleCache.has(current)) continue;
+      for (const dep of this.staticImports.get(current)?.edges ?? []) {
+        if (!seen.has(dep)) {
+          seen.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+    return queue.filter((current) => !this.moduleCache.has(current));
+  }
+
+  /**
+   * Called before the modules of `ids` run for the first time (after their payload arrived),
+   * so a subclass can prepare replacements asynchronously, for example mocks whose factories
+   * are async. `initModule` itself is synchronous.
+   * @param {string[]} _ids
+   * @returns {void | Promise<void>}
+   */
+  beforeRun(_ids) {}
+
+  /**
    * The first pull of a module that the runner has no number for: its payload numbers it.
    * @param {string} id
    * @param {string} file
