@@ -444,7 +444,8 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
   /// no module in its static closure (`start` included) has side effects, is CommonJS, has
   /// top-level await, or has synthesized exports. Externals are loaded before the payload runs,
   /// so they never block it. Running such a module later, or never, changes nothing observable
-  /// but the time it runs and the TDZ errors of a cycle.
+  /// but the time it runs, the TDZ errors of a cycle, and when the load error of an external it
+  /// imports is thrown.
   /// See internal-docs/module-runner/design.md.
   pub fn is_deferrable(&mut self, start: ModuleIdx) -> bool {
     if !(self.lazy_evaluation && self.module_runner) {

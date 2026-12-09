@@ -29,6 +29,7 @@ async function setup(
   entries: string[],
   onFinished: any,
   devMode: Record<string, boolean> = {},
+  plugins: any[] = [],
 ) {
   const dir = writeFixture({
     ...files,
@@ -40,6 +41,7 @@ async function setup(
       input: path.join(dir, 'entry.js'),
       cwd: dir,
       platform: 'node',
+      plugins,
       experimental: { devMode: { lazy: true, moduleRunner: true, ...devMode } },
     },
     { dir: path.join(dir, 'dist'), sourcemap: true },
@@ -248,5 +250,69 @@ test(
     expect(mod.read()).toBe('used');
     expect(runner.isExecuted('used.js')).toBe(true);
     expect(runner.isExecuted('unused.js')).toBe(false);
+  },
+);
+
+test(
+  'an external that fails to load throws only when it runs, so a runner can replace it',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const { dir, engine, ModuleRunner, transport } = await setup(
+      {
+        'mocked.test.js': `import { value } from '#virtual/missing'; export const read = () => value;`,
+        'unmocked.test.js': `import { value } from './shared.js'; export const read = () => value;`,
+        'unmocked-2.test.js': `import { value } from './shared.js'; export const read = () => value;`,
+        'shared.js': `export { value } from '#virtual/missing';`,
+        // what Vitest's mock hoisting turns an import into
+        'dynamic.test.js': `export const read = async () => (await import('#virtual/missing')).value;`,
+      },
+      ['mocked.test.js', 'unmocked.test.js', 'unmocked-2.test.js', 'dynamic.test.js'],
+      onTestFinished,
+      {},
+      // What a test runner adds: an import that does not resolve is left to the runtime.
+      [
+        {
+          name: 'unresolved-to-runtime',
+          resolveId: (id: string) => (id.startsWith('#virtual/') ? { id, external: true } : null),
+        },
+      ],
+    );
+    // Replacements are prepared in `beforeRun`, as a test runner prepares mocks. `ids` has the
+    // bundled modules of a graph; its externals are in `externals` / `externalErrors`.
+    class ReplacingRunner extends ModuleRunner {
+      replacements = new Map<string, any>();
+      prepared = new Map<string, any>();
+      override async beforeRun(ids: string[]) {
+        for (const id of [...ids, ...this.externalErrors.keys()]) {
+          if (this.replacements.has(id)) this.prepared.set(id, this.replacements.get(id));
+        }
+      }
+      override initModule(id: string) {
+        if (this.prepared.has(id) && !this.moduleCache.has(id)) {
+          this.registerModule(id, { exports: this.prepared.get(id) });
+        }
+        return super.initModule(id);
+      }
+    }
+    const mocked = new ReplacingRunner({ transport, root: dir, clientId: 'runner-missing-1' });
+    mocked.replacements.set('#virtual/missing', { value: 42 });
+    expect((await mocked.import(path.join(dir, 'mocked.test.js'))).read()).toBe(42);
+
+    const dynamic = new ReplacingRunner({ transport, root: dir, clientId: 'runner-missing-3' });
+    const { read } = await dynamic.import(path.join(dir, 'dynamic.test.js'));
+    // registered after the importing module ran, before the `import()`
+    dynamic.replacements.set('#virtual/missing', { value: 43 });
+    expect(await read()).toBe(43);
+
+    const unmocked = new ReplacingRunner({ transport, root: dir, clientId: 'runner-missing-2' });
+    await expect(unmocked.import(path.join(dir, 'unmocked.test.js'))).rejects.toThrow(
+      /#virtual\/missing/,
+    );
+    expect(unmocked.externalErrors.has('#virtual/missing')).toBe(true);
+    // a module that threw keeps throwing, not handing out what it registered before
+    await expect(unmocked.import(path.join(dir, 'unmocked-2.test.js'))).rejects.toThrow(
+      /#virtual\/missing/,
+    );
+    await engine.close();
   },
 );

@@ -40,6 +40,12 @@ export class ModuleRunner extends DevRuntime {
    * @type {Map<string, any>}
    */
   externals = new Map();
+  /**
+   * Externals that failed to load, by id, with their error. A runner may replace such a module
+   * (a mock of a module that does not exist); `initModule` throws the error if it runs as is.
+   * @type {Map<string, unknown>}
+   */
+  externalErrors = new Map();
   /** @type {Map<string, Promise<any>>} */
   #loadingExternals = new Map();
   /** @type {Map<string, object>} */
@@ -122,9 +128,10 @@ export class ModuleRunner extends DevRuntime {
   }
 
   /**
-   * Called before the modules of `ids` run for the first time (after their payload arrived),
-   * so a subclass can prepare replacements asynchronously, for example mocks whose factories
-   * are async. `initModule` itself is synchronous.
+   * Called before the modules of `ids` run for the first time (after their payload arrived,
+   * and before an external that `import()` loads runs; `ids` then holds only that external's
+   * specifier), so a subclass can prepare replacements asynchronously, for example mocks whose
+   * factories are async. `initModule` itself is synchronous.
    * @param {string[]} _ids
    * @returns {void | Promise<void>}
    */
@@ -235,13 +242,21 @@ export class ModuleRunner extends DevRuntime {
    * @param {string} id
    */
   async loadExternal(id) {
-    if (this.externals.has(id)) return;
+    if (this.externals.has(id) || this.externalErrors.has(id)) return;
     let loading = this.#loadingExternals.get(id);
     if (!loading) {
-      loading = this.importNative(id).then((namespace) => {
-        this.externals.set(id, namespace);
-        this.#loadingExternals.delete(id);
-      });
+      loading = this.importNative(id).then(
+        (namespace) => {
+          this.externals.set(id, namespace);
+          this.#loadingExternals.delete(id);
+        },
+        // Not fatal for the payload: a runner may replace the module (a mock of a module that
+        // does not exist). `initModule` throws the error if the module itself is run.
+        (error) => {
+          this.externalErrors.set(id, error);
+          this.#loadingExternals.delete(id);
+        },
+      );
       this.#loadingExternals.set(id, loading);
     }
     await loading;
@@ -253,8 +268,27 @@ export class ModuleRunner extends DevRuntime {
    */
   async importExternal(id) {
     await this.loadExternal(id);
+    // Like a lazy boundary: a runner may replace the external (a mock registered after the
+    // importing module started, as `vi.mock` hoisting does).
+    if (!this.moduleCache.has(id)) await this.beforeRun([id]);
     this.initModule(id);
     return this.loadExports(id);
+  }
+
+  /**
+   * Errors thrown by module bodies, by id, until the module is evicted (`removeModuleCache`,
+   * `reset()`).
+   * @type {Map<string, unknown>}
+   */
+  moduleErrors = new Map();
+
+  /**
+   * @param {string} id
+   * @override
+   */
+  removeModuleCache(id) {
+    this.moduleErrors.delete(id);
+    return super.removeModuleCache(id);
   }
 
   /**
@@ -270,16 +304,31 @@ export class ModuleRunner extends DevRuntime {
    * @override
    */
   initModule(id) {
+    // Like Node, a module whose body threw throws the same error on every later import, instead
+    // of handing out the exports it registered before it threw.
+    if (this.moduleErrors.has(id)) throw this.moduleErrors.get(id);
     if (this.moduleCache.has(id)) return this.loadExports(id);
     const factory = this.factories.get(id);
     if (!factory && this.externals.has(id)) {
       this.registerModule(id, { exports: this.externals.get(id) });
       return this.loadExports(id);
     }
+    if (!factory && this.externalErrors.has(id)) throw this.externalErrors.get(id);
     if (!factory) return super.initModule(id);
-    const result = /** @type {unknown} */ (factory(id));
+    let result;
+    try {
+      result = /** @type {unknown} */ (factory(id));
+    } catch (error) {
+      this.moduleErrors.set(id, error);
+      throw error;
+    }
     if (result instanceof Promise) {
-      const done = result.finally(() => this.evaluating.delete(id));
+      const done = result
+        .catch((error) => {
+          this.moduleErrors.set(id, error);
+          throw error;
+        })
+        .finally(() => this.evaluating.delete(id));
       this.evaluating.set(id, done);
     }
     return this.loadExports(id);
