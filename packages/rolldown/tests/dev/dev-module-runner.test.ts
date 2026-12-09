@@ -328,6 +328,8 @@ test(
         // Each specifier resolves only from `nested/`, not from the payload's directory.
         'nested/loader.js': `export const load = (specifier) => import(specifier);`,
         'nested/target.js': `export const value = 'target';`,
+        'nested/tla.js': `await new Promise((r) => setTimeout(r, 50)); export const value = 'tla';`,
+        'nested/tla-throws.js': `await new Promise((_, reject) => setTimeout(() => reject(new Error('tla failed')), 10)); export const value = 1;`,
         'nested/package.json': `{ "imports": { "#inner": "./inner.js" } }`,
         'nested/inner.js': `export const value = 'inner';`,
         'nested/legacy.cjs': `module.exports = { value: 'cjs' };`,
@@ -374,6 +376,11 @@ test(
     // A module of the static graph: the instance a test spies on, not a second, native one.
     expect(await load(pathToFileURL(path.join(dir, 'nested/shared.js')).href)).toBe(shared);
     expect(payloads).toHaveLength(2);
+    // Like `import()`, it waits for the body of a module with top-level await.
+    expect((await load('./tla.js')).value).toBe('tla');
+    // A body that threw rejects every import, not only the first one.
+    await expect(load('./tla-throws.js')).rejects.toThrow('tla failed');
+    await expect(load('./tla-throws.js')).rejects.toThrow('tla failed');
     // A package import of the importer's package.
     expect((await load('#inner')).value).toBe('inner');
     // CommonJS interop as for a static `import()` in the importer.

@@ -76,9 +76,20 @@ export class ModuleRunner extends DevRuntime {
   async import(file) {
     const id = this.toStableId(file);
     const exports = await this.requestLazy(id, `${file}?rolldown-lazy=1`, 1);
-    // A module with top-level await has an async factory: wait for its body.
-    await this.evaluating.get(id);
+    await this.#evaluated(id);
     return exports;
+  }
+
+  /**
+   * Waits for the body of a module with top-level await (an async factory), like a native
+   * `import()`, and throws the error of a body that threw, on this import and every later one.
+   * Only the module's own body: a dependency with top-level await is not waited for.
+   * See internal-docs/module-runner/design.md.
+   * @param {string} id
+   */
+  async #evaluated(id) {
+    await this.evaluating.get(id);
+    if (this.moduleErrors.has(id)) throw this.moduleErrors.get(id);
   }
 
   /** @type {Map<string, Promise<unknown>>} */
@@ -302,7 +313,13 @@ export class ModuleRunner extends DevRuntime {
     if (!resolved.proxyModuleId) {
       throw new Error(`No lazy proxy for \`${request}\` imported from \`${importer}\``);
     }
-    return this.requestLazy(resolved.id, resolved.proxyModuleId, resolved.isNodeMode ? 1 : 0);
+    const exports = await this.requestLazy(
+      resolved.id,
+      resolved.proxyModuleId,
+      resolved.isNodeMode ? 1 : 0,
+    );
+    await this.#evaluated(resolved.id);
+    return exports;
   }
 
   /** @type {Map<string, (id: string) => Promise<any>>} */
