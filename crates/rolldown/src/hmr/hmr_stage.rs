@@ -14,8 +14,8 @@ use oxc::ast::builder::AstBuilder;
 use oxc_traverse::traverse_mut;
 use rolldown_common::{
   ClientHmrInput, ClientHmrUpdate, ExportsKind, HmrLazyChunkOutput, HmrPatch, HmrStampTable,
-  HmrUpdate, ImportKind, Module, ModuleIdx, ModuleTable, NormalModule, ScanMode, WatcherChangeKind,
-  is_lazy_proxy, lazy_proxy_target, write_lazy_proxy_id,
+  HmrUpdate, ImportKind, Module, ModuleId, ModuleIdx, ModuleTable, NormalModule, ResolvedId,
+  ScanMode, WatcherChangeKind, is_lazy_proxy, lazy_proxy_target, write_lazy_proxy_id,
 };
 use rolldown_ecmascript::{EcmaAst, EcmaCompiler, PrintCommentsOptions, PrintOptions};
 use rolldown_error::BuildResult;
@@ -707,6 +707,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     shipped: &FxHashMap<ArcStr, u32>,
     evaluated: &FxHashMap<ArcStr, u32>,
     stamp_table: &HmrStampTable,
+    scan_unknown_proxy: bool,
     merged: &mut bool,
   ) -> BuildResult<HmrLazyChunkOutput> {
     tracing::debug!(
@@ -735,23 +736,33 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     }
 
     // 1. Get the originative resolved_id from the cached module
-    // The proxy module should already be in the cache from the initial build.
-    let (entry_module_idx, resolved_id) = self
-      .cache
-      .module_id_to_idx
-      .get(module_id)
-      .and_then(|state| {
-        let idx = state.idx();
-        let module = &self.module_table().modules[idx];
-        if let Module::Normal(module) = module {
-          Some((idx, module.originative_resolved_id.clone()))
-        } else {
-          None
-        }
-      })
-      .ok_or_else(|| {
+    // The proxy module is in the cache from the build that resolved it, unless no module imports
+    // it: a module runner's `import()` with a specifier computed at runtime resolves its proxy
+    // with `resolve_dynamic_import`. The caller passes `scan_unknown_proxy` only for a proxy that
+    // `resolve_dynamic_import` handed out, so any other id stays rejected (#9969).
+    // See internal-docs/module-runner/design.md.
+    let not_found = || -> BuildResult<HmrLazyChunkOutput> {
+      Err(
         vec![anyhow::anyhow!("Lazy entry module not found in cache. module_id={module_id}").into()]
-      })?;
+          .into(),
+      )
+    };
+    let cached = self.cache.module_id_to_idx.get(module_id).and_then(|state| {
+      let idx = state.idx();
+      let module = &self.module_table().modules[idx];
+      if let Module::Normal(module) = module {
+        Some((idx, module.originative_resolved_id.clone()))
+      } else {
+        None
+      }
+    });
+    let (entry_module_idx, resolved_id) = match cached {
+      Some((idx, resolved_id)) => (Some(idx), resolved_id),
+      None if scan_unknown_proxy && is_lazy_proxy(module_id) => {
+        (None, ResolvedId { id: ModuleId::new(module_id), ..Default::default() })
+      }
+      None => return not_found(),
+    };
 
     // 2. Scan the route into the graph, unless the graph holds it already. Only the fetched
     // template has an `import()`, and a failed scan never reaches `merge`, so a resolved
@@ -759,13 +770,14 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     // or a build after the proxy was marked fetched). A route whose own proxy
     // waits for a rescan scans again, so a deleted route file reports its error.
     // See internal-docs/lazy-compilation/design.md ("Repeat Visits").
-    let route_merged =
-      self.module_table().modules[entry_module_idx].as_normal().is_some_and(|proxy| {
+    let route_merged = entry_module_idx.is_some_and(|idx| {
+      self.module_table().modules[idx].as_normal().is_some_and(|proxy| {
         proxy
           .import_records
           .iter()
           .any(|rec| rec.kind == ImportKind::DynamicImport && rec.resolved_module.is_some())
-      });
+      })
+    });
     let needs_scan =
       !route_merged || self.cache.pending_rescans.iter().any(|queued| queued.id == resolved_id.id);
 
@@ -814,6 +826,12 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
         .await?;
     }
     let side_effects_time = phase_start.elapsed();
+
+    let Some(entry_module_idx) = entry_module_idx
+      .or_else(|| self.cache.module_id_to_idx.get(module_id).map(|state| state.idx()))
+    else {
+      return not_found();
+    };
 
     let phase_start = Instant::now();
     // The proxy is only the walk root: it never runs in the client, so the payload does not

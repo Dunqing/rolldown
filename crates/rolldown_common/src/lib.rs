@@ -145,6 +145,7 @@ pub use crate::{
   hmr::{
     client_hmr_input::ClientHmrInput,
     client_hmr_update::ClientHmrUpdate,
+    dynamic_import_resolution::DynamicImportResolution,
     hmr_patch::HmrPatch,
     hmr_stamp_table::HmrStampTable,
     hmr_update::HmrUpdate,

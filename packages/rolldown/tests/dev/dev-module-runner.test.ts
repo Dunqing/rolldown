@@ -316,3 +316,66 @@ test(
     await engine.close();
   },
 );
+
+test(
+  'import() with a specifier computed at runtime resolves from the importer, through the bundler',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const { dir, engine, ModuleRunner, transport, payloads } = await setup(
+      {
+        'computed.test.js': `export { load } from './nested/loader.js';`,
+        // Each specifier resolves only from `nested/`, not from the payload's directory.
+        'nested/loader.js': `export const load = (specifier) => import(specifier);`,
+        'nested/target.js': `export const value = 'target';`,
+        'nested/package.json': `{ "imports": { "#inner": "./inner.js" } }`,
+        'nested/inner.js': `export const value = 'inner';`,
+        'nested/legacy.cjs': `module.exports = { value: 'cjs' };`,
+        'nested/node_modules/only-here/package.json': `{ "name": "only-here", "type": "module", "exports": "./index.js" }`,
+        'nested/node_modules/only-here/index.js': `export const value = 'only-here';`,
+      },
+      ['computed.test.js'],
+      onTestFinished,
+      {},
+      [
+        {
+          // What a test runner's `external` does: the resolved package stays external.
+          name: 'external-package',
+          async resolveId(this: any, id: string, importer: string) {
+            if (id !== 'only-here') return null;
+            const resolved = await this.resolve(id, importer, { skipSelf: true });
+            return resolved && { id: resolved.id, external: true };
+          },
+        },
+      ],
+    );
+    const runner = new ModuleRunner({
+      transport: {
+        ...transport,
+        resolveDynamicImport: (specifier: string, importer: string) =>
+          engine.resolveDynamicImport(specifier, importer),
+      },
+      root: dir,
+      clientId: 'runner-computed',
+    });
+    await engine.registerClient(runner.clientId);
+    const { load } = await runner.import(path.join(dir, 'computed.test.js'));
+    expect(payloads[0]).toContain('__rolldown_runtime__.dynamicImport(specifier, ');
+
+    // A relative path to a module that nothing imports: one payload, like a lazy `import()`.
+    expect((await load('./' + 'target.js')).value).toBe('target');
+    expect(payloads).toHaveLength(2);
+    expect(payloads[1]).toMatch(/registerFactory\("nested\/target\.js"/);
+    expect(await load('./target.js')).toBe(await load('./target.js'));
+    expect(payloads).toHaveLength(2);
+    // A package import of the importer's package.
+    expect((await load('#inner')).value).toBe('inner');
+    // CommonJS interop as for a static `import()` in the importer.
+    expect((await load('./legacy.cjs')).default).toEqual({ value: 'cjs' });
+    // An external goes through the registry, loaded from where the bundler resolved it.
+    expect((await load('only-here')).value).toBe('only-here');
+    expect(runner.externals.has(path.join(dir, 'nested/node_modules/only-here/index.js'))).toBe(
+      true,
+    );
+    await expect(load('./missing.js')).rejects.toThrow(/missing\.js/);
+  },
+);

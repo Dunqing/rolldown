@@ -1739,6 +1739,12 @@ export declare class BindingDevEngine {
    */
   compileEntry(moduleId: string, clientId: string): Promise<BindingResult<BindingLazyChunkOutput>>
   /**
+   * Resolves `import(specifier)` with a specifier computed at runtime in the module with the
+   * stable id `importer`, for a module runner: an external, or a bundled module with the lazy
+   * proxy that `compileEntry` compiles.
+   */
+  resolveDynamicImport(specifier: string, importer: string): Promise<BindingResult<BindingDynamicImportResolution>>
+  /**
    * Same data the plugin-context `getModuleInfo` returns, readable from the engine
    * handle at any time (no hook context needed).
    */
@@ -2346,6 +2352,17 @@ export interface BindingDevWatchOptions {
   watcher?: BindingWatcherFileWatcherOptions
   include?: Array<BindingStringOrRegex>
   exclude?: Array<BindingStringOrRegex>
+}
+
+/** Where a module runner's `import()` with a specifier computed at runtime goes. */
+export interface BindingDynamicImportResolution {
+  /** The registry id: the stable id of a bundled module, or the id of an external. */
+  id: string
+  external: boolean
+  /** The lazy proxy of a bundled module, for `compileEntry`. */
+  proxyModuleId?: string
+  /** `isNodeMode` of `requestLazy`: the importer follows Node's interop for a CommonJS importee. */
+  isNodeMode: boolean
 }
 
 export interface BindingEmittedAsset {

@@ -3,6 +3,7 @@ import {
   type BindingClientHmrUpdate,
   BindingDevEngine,
   type BindingDevOptions,
+  type BindingDynamicImportResolution,
   type BindingLazyChunkOutput,
   type BindingModuleInfo,
   BindingRebuildStrategy,
@@ -222,5 +223,20 @@ export class DevEngine {
    */
   async compileEntry(moduleId: string, clientId: string): Promise<BindingLazyChunkOutput> {
     return unwrapBindingResult(await this.#inner.compileEntry(moduleId, clientId));
+  }
+
+  /**
+   * Resolves `import(specifier)` with a specifier computed at runtime, for a module runner
+   * (`experimental.devMode.moduleRunner`): from the module with the stable id `importer`, the
+   * way the build resolves a dynamic import. A bundled module comes back with the lazy proxy
+   * that {@link compileEntry} compiles; an external with the id to load it by.
+   * {@link compileEntry} then serves that file even though no module imports it, so only a
+   * trusted server-side runner may call this, never a network client.
+   */
+  async resolveDynamicImport(
+    specifier: string,
+    importer: string,
+  ): Promise<BindingDynamicImportResolution> {
+    return unwrapBindingResult(await this.#inner.resolveDynamicImport(specifier, importer));
   }
 }

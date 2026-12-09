@@ -15,9 +15,23 @@ pub type SharedLazyEntries = Arc<FxDashSet<ArcStr>>;
 #[derive(Clone)]
 pub struct LazyCompilationContext {
   pub fetched_entries: SharedLazyEntries,
+  /// Proxies of `import()` calls with a specifier computed at runtime, which a module runner
+  /// resolved (`Bundler::resolve_dynamic_import`). No module in the graph imports them.
+  pub runtime_entries: SharedLazyEntries,
 }
 
 impl LazyCompilationContext {
+  pub fn mark_as_runtime_entry(&self, proxy_module_id: &str) {
+    self.runtime_entries.insert(proxy_module_id.into());
+  }
+
+  /// Whether a compile may scan `proxy_module_id` into the graph although no module there
+  /// imports it. Only a proxy that a module runner resolved qualifies, so the #9969 gate stays
+  /// for every other id. See internal-docs/lazy-compilation/implementation.md.
+  pub fn is_runtime_entry(&self, proxy_module_id: &str) -> bool {
+    self.runtime_entries.contains(proxy_module_id)
+  }
+
   pub fn mark_as_fetched(&self, proxy_module_id: &str) {
     self.fetched_entries.insert(proxy_module_id.into());
   }
@@ -38,6 +52,8 @@ struct OriginalResolveCall {
 pub struct LazyCompilationPlugin {
   lazy_entries: SharedLazyEntries,
   fetched_entries: SharedLazyEntries,
+  /// Shared with the bundler through `LazyCompilationContext`; the plugin itself never reads it.
+  runtime_entries: SharedLazyEntries,
   /// Keyed by proxy id. Each resolution of the proxy replaces the call. Like `lazy_entries`, it is
   /// never cleaned up.
   original_calls: FxDashMap<ArcStr, OriginalResolveCall>,
@@ -47,11 +63,19 @@ impl LazyCompilationPlugin {
   pub fn new() -> Self {
     let lazy_entries: SharedLazyEntries = Arc::new(FxDashSet::default());
     let fetched_entries: SharedLazyEntries = Arc::new(FxDashSet::default());
-    LazyCompilationPlugin { lazy_entries, fetched_entries, original_calls: FxDashMap::default() }
+    LazyCompilationPlugin {
+      lazy_entries,
+      fetched_entries,
+      runtime_entries: Arc::default(),
+      original_calls: FxDashMap::default(),
+    }
   }
 
   pub fn context(&self) -> LazyCompilationContext {
-    LazyCompilationContext { fetched_entries: Arc::clone(&self.fetched_entries) }
+    LazyCompilationContext {
+      fetched_entries: Arc::clone(&self.fetched_entries),
+      runtime_entries: Arc::clone(&self.runtime_entries),
+    }
   }
 }
 

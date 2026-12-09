@@ -494,6 +494,19 @@ impl DevEngine {
     result
   }
 
+  /// Resolves `import(specifier)` with a specifier computed at runtime in the module with the
+  /// stable id `importer`, for a module runner. A bundled module comes back with its lazy proxy,
+  /// which `compile_lazy_entry` compiles. See internal-docs/module-runner/design.md.
+  pub async fn resolve_dynamic_import(
+    &self,
+    specifier: &str,
+    importer: &str,
+  ) -> BuildResult<rolldown_common::DynamicImportResolution> {
+    self.create_error_if_closed()?;
+    let mut bundler = self.bundler.lock().await;
+    bundler.resolve_dynamic_import(specifier, importer).await
+  }
+
   /// Notify the coordinator that a lazy compile ran. It always watches the compile's files,
   /// and queues a rebuild only when `rebuild` is true.
   fn notify_module_changed(
