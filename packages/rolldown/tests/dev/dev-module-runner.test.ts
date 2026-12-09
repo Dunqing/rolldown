@@ -406,6 +406,8 @@ test(
         // Each specifier resolves only from `nested/`, not from the payload's directory.
         'nested/loader.js': `export const load = (specifier) => import(specifier);`,
         'nested/target.js': `export const value = 'target';`,
+        'nested/tla.js': `await new Promise((r) => setTimeout(r, 50)); export const value = 'tla';`,
+        'nested/tla-throws.js': `await new Promise((_, reject) => setTimeout(() => reject(new Error('tla failed')), 10)); export const value = 1;`,
         'nested/package.json': `{ "imports": { "#inner": "./inner.js" } }`,
         'nested/inner.js': `export const value = 'inner';`,
         'nested/legacy.cjs': `module.exports = { value: 'cjs' };`,
@@ -450,6 +452,11 @@ test(
     // A module of the static graph: the instance a test spies on, not a second, native one.
     expect(await load(pathToFileURL(path.join(dir, 'nested/shared.js')).href)).toBe(shared);
     expect(payloads).toHaveLength(2);
+    // Like `import()`, it waits for the body of a module with top-level await.
+    expect((await load('./tla.js')).value).toBe('tla');
+    // A body that threw rejects every import, not only the first one.
+    await expect(load('./tla-throws.js')).rejects.toThrow('tla failed');
+    await expect(load('./tla-throws.js')).rejects.toThrow('tla failed');
     // A package import of the importer's package.
     expect((await load('#inner')).value).toBe('inner');
     // CommonJS interop as for a static `import()` in the importer.
@@ -499,3 +506,33 @@ for (const lazyEvaluation of [false, true]) {
     },
   );
 }
+
+test(
+  'a run that reset() evicted during its top-level await leaves the next run alone',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const { dir, ModuleRunner, transport } = await setup(
+      {
+        'tla.test.js': `
+          const run = (globalThis.__tlaRuns = (globalThis.__tlaRuns ?? 0) + 1);
+          await new Promise((r) => setTimeout(r, run === 1 ? 100 : 200));
+          if (run === 1) throw new Error('first run');
+          export default run;
+        `,
+      },
+      ['tla.test.js'],
+      onTestFinished,
+    );
+    (globalThis as any).__tlaRuns = 0;
+    const runner = new ModuleRunner({ transport, root: dir });
+    const file = path.join(dir, 'tla.test.js');
+    const first = runner.import(file).catch((error) => error);
+    await vi.waitFor(() => expect((globalThis as any).__tlaRuns).toBe(1), { interval: 1 });
+    runner.reset();
+    const second = runner.import(file);
+    expect(await first).toBeInstanceOf(Error);
+    expect((await first).message).toBe('first run');
+    // The first run's rejection, which settles while the second run waits, is not the second's.
+    expect((await second).default).toBe(2);
+  },
+);

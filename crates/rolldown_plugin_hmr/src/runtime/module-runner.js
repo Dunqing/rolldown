@@ -116,9 +116,20 @@ export class ModuleRunner extends DevRuntime {
     const id = this.toStableId(file);
     if (!this.nums.has(id) && !this.moduleCache.has(id)) await this.#pullEntry(id, file);
     const exports = await this.requestLazy(id);
-    // A module with top-level await has an async factory: wait for its body.
-    await this.evaluating.get(id);
+    await this.#evaluated(id);
     return exports;
+  }
+
+  /**
+   * Waits for the body of a module with top-level await (an async factory), like a native
+   * `import()`, and throws the error of a body that threw, on this import and every later one.
+   * Only the module's own body: a dependency with top-level await is not waited for.
+   * See internal-docs/module-runner/design.md.
+   * @param {string} id
+   */
+  async #evaluated(id) {
+    await this.evaluating.get(id);
+    if (this.moduleErrors.has(id)) throw this.moduleErrors.get(id);
   }
 
   /**
@@ -431,7 +442,9 @@ export class ModuleRunner extends DevRuntime {
     if (!this.moduleCache.has(resolved.id) && this.needsRequest(resolved.id)) {
       await this.#pullEntry(resolved.id, resolved.file);
     }
-    return this.requestLazy(resolved.id, resolved.isNodeMode ? 1 : 0);
+    const exports = await this.requestLazy(resolved.id, resolved.isNodeMode ? 1 : 0);
+    await this.#evaluated(resolved.id);
+    return exports;
   }
 
   /** @type {Map<string, (id: string) => Promise<any>>} */
@@ -508,6 +521,7 @@ export class ModuleRunner extends DevRuntime {
    */
   removeModuleCache(id) {
     this.moduleErrors.delete(id);
+    this.evaluating.delete(id);
     return super.removeModuleCache(id);
   }
 
@@ -545,12 +559,17 @@ export class ModuleRunner extends DevRuntime {
       throw error;
     }
     if (result instanceof Promise) {
+      // A run that `reset()` evicted while its top-level await was pending leaves the state of
+      // the module's next run alone.
+      /** @type {Promise<unknown>} */
       const done = result
         .catch((error) => {
-          this.moduleErrors.set(id, error);
+          if (this.evaluating.get(id) === done) this.moduleErrors.set(id, error);
           throw error;
         })
-        .finally(() => this.evaluating.delete(id));
+        .finally(() => {
+          if (this.evaluating.get(id) === done) this.evaluating.delete(id);
+        });
       this.evaluating.set(id, done);
     }
     return this.loadExports(id);
