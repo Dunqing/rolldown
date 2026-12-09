@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { dev } from 'rolldown/experimental';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 
 const TEST_TIMEOUT = 60_000;
 
@@ -379,3 +379,41 @@ test(
     await expect(load('./missing.js')).rejects.toThrow(/missing\.js/);
   },
 );
+
+for (const lazyEvaluation of [false, true]) {
+  test(
+    `exports are configurable, so a test runner can spy on them (lazyEvaluation: ${lazyEvaluation})`,
+    { timeout: TEST_TIMEOUT },
+    async ({ onTestFinished }) => {
+      const { dir, engine, ModuleRunner, transport } = await setup(
+        {
+          'spy.test.js': `
+            import * as math from './math.js';
+            import { double, triple } from './uses-math.js';
+            export { math, double, triple };
+          `,
+          'uses-math.js': `
+            import { add, mul } from './math.js';
+            export const double = (n) => add(n, n);
+            export const triple = (n) => mul(n, 3);
+          `,
+          'math.js': `export const add = (a, b) => a + b; export * from './mul.js';`,
+          'mul.js': `export const mul = (a, b) => a * b;`,
+        },
+        ['spy.test.js'],
+        onTestFinished,
+        { lazyEvaluation },
+      );
+      const runner = new ModuleRunner({ transport, root: dir });
+      await engine.registerClient(runner.clientId);
+      const { math, double, triple } = await runner.import(path.join(dir, 'spy.test.js'));
+      expect(Object.getOwnPropertyDescriptor(math, 'add')?.configurable).toBe(true);
+      const add = vi.spyOn(math, 'add').mockReturnValue(100);
+      // a re-exported binding (`export *`)
+      vi.spyOn(math, 'mul').mockReturnValue(200);
+      expect(double(2)).toBe(100);
+      expect(triple(2)).toBe(200);
+      expect(add).toHaveBeenCalledWith(2, 2);
+    },
+  );
+}

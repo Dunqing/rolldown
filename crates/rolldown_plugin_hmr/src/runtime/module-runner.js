@@ -216,7 +216,9 @@ export class ModuleRunner extends DevRuntime {
           return descriptor;
         },
         set: () => false,
-        defineProperty: () => false,
+        // A redefined export (`vi.spyOn`) lands on the module's namespace.
+        defineProperty: (_, key, descriptor) =>
+          Reflect.defineProperty(exportsOf(), key, descriptor),
         deleteProperty: () => false,
       });
       this.#lazyNamespaces.set(id, namespace);
@@ -325,6 +327,44 @@ export class ModuleRunner extends DevRuntime {
     }
     return importFrom(specifier);
   }
+
+  /**
+   * The namespace of a bundled module. Like Vite's SSR transform, every export is a configurable
+   * getter, so a test runner can redefine it (`vi.spyOn(namespace, 'name')`).
+   * @param {Record<string, () => unknown>} all
+   * @param {number} [flags] as `__exportAll` in the runtime: `1` no `Symbol.toStringTag`, `2` stays extensible
+   * @internal
+   */
+  __exportAll = (all, flags = 0) => {
+    const target = Object.setPrototypeOf({}, null);
+    for (const name in all) {
+      Object.defineProperty(target, name, { get: all[name], enumerable: true, configurable: true });
+    }
+    if (!(flags & 1)) Object.defineProperty(target, Symbol.toStringTag, { value: 'Module' });
+    return flags & 2 ? target : Object.preventExtensions(target);
+  };
+
+  /**
+   * `export * from`: copies the exports of `mod` but `default` to `target` as configurable getters,
+   * like `__exportAll`.
+   * @param {object} target
+   * @param {any} mod
+   * @internal
+   */
+  __reExport = (target, mod) => {
+    if ((mod && typeof mod === 'object') || typeof mod === 'function') {
+      for (const key of Object.getOwnPropertyNames(mod)) {
+        if (key === 'default' || Object.prototype.hasOwnProperty.call(target, key)) continue;
+        const descriptor = Object.getOwnPropertyDescriptor(mod, key);
+        Object.defineProperty(target, key, {
+          get: () => mod[key],
+          enumerable: !descriptor || descriptor.enumerable,
+          configurable: true,
+        });
+      }
+    }
+    return target;
+  };
 
   /**
    * Errors thrown by module bodies, by id, until the module is evicted (`removeModuleCache`,
