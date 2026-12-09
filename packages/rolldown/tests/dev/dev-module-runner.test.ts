@@ -401,7 +401,8 @@ test(
   async ({ onTestFinished }) => {
     const { dir, engine, ModuleRunner, transport, payloads } = await setup(
       {
-        'computed.test.js': `export { load } from './nested/loader.js';`,
+        'computed.test.js': `export { load } from './nested/loader.js'; export * as shared from './nested/shared.js';`,
+        'nested/shared.js': `export const value = 'shared';`,
         // Each specifier resolves only from `nested/`, not from the payload's directory.
         'nested/loader.js': `export const load = (specifier) => import(specifier);`,
         'nested/target.js': `export const value = 'target';`,
@@ -434,14 +435,20 @@ test(
       },
       root: dir,
     });
-    const { load } = await runner.import(path.join(dir, 'computed.test.js'));
+    const { load, shared } = await runner.import(path.join(dir, 'computed.test.js'));
     expect(payloads[0]).toContain('__rolldown_runtime__.dynamicImport(specifier, ');
 
     // A relative path to a module that nothing imports: one payload, like a lazy `import()`.
     expect((await load('./' + 'target.js')).value).toBe('target');
     expect(payloads).toHaveLength(2);
     expect(payloads[1]).toMatch(/registerFactory\("nested\/target\.js"/);
-    expect(await load('./target.js')).toBe(await load('./target.js'));
+    const target = await load('./target.js');
+    // An absolute path and a `file:` URL load the same module through the runner, not natively.
+    expect(await load(path.join(dir, 'nested/target.js'))).toBe(target);
+    expect(await load(pathToFileURL(path.join(dir, 'nested/target.js')).href)).toBe(target);
+    expect(payloads).toHaveLength(2);
+    // A module of the static graph: the instance a test spies on, not a second, native one.
+    expect(await load(pathToFileURL(path.join(dir, 'nested/shared.js')).href)).toBe(shared);
     expect(payloads).toHaveLength(2);
     // A package import of the importer's package.
     expect((await load('#inner')).value).toBe('inner');
