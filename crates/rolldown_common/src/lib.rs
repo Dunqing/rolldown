@@ -145,6 +145,7 @@ pub use crate::{
   },
   hmr::{
     client_have::{ClientHave, ClientHaveError, HmrNumSet},
+    dynamic_import_resolution::DynamicImportResolution,
     hmr_patch::{HmrPatch, HmrPullResponse},
     hmr_session::{HMR_CATCH_UP_RING_SIZE, HmrCatchUp, HmrRingEntry, HmrSession, SharedHmrSession},
     hmr_update::HmrUpdate,

@@ -1,4 +1,4 @@
-use oxc::allocator::GetAllocator;
+use oxc::allocator::{GetAllocator, TakeIn};
 use oxc::ast::ast::Str;
 use oxc::{
   allocator::IntoIn,
@@ -687,6 +687,40 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
     vec![decl_stmt]
   }
 
+  /// Module runner mode: `import(specifier)` with a specifier computed at runtime becomes
+  /// `__rolldown_runtime__.dynamicImport(specifier, __rolldown_module_id__)`, so the runner
+  /// resolves it from this module, through the bundler, as the build resolves a dynamic import.
+  /// Left as `import()`, it would resolve from the payload's file.
+  /// See internal-docs/module-runner/design.md.
+  fn rewrite_runtime_dynamic_import(&self, it: &mut ast::Expression<'ast>) {
+    let ast::Expression::ImportExpression(import_expr) = it else {
+      return;
+    };
+    let mut arguments = oxc::allocator::Vec::from_array_in(
+      [
+        ast::Argument::from(import_expr.source.take_in(self)),
+        ast::Argument::from(Expression::new_id_ref_expr(
+          SPAN,
+          crate::hmr::utils::MODULE_ID_PARAM_FOR_HMR,
+          self,
+        )),
+      ],
+      self,
+    );
+    // Kept for their side effects; the runner reads no import attributes.
+    if let Some(options) = import_expr.options.take() {
+      arguments.push(ast::Argument::from(options));
+    }
+    *it = ast::Expression::new_call_expression(
+      SPAN,
+      Expression::new_member_access_expr("__rolldown_runtime__", "dynamicImport", self),
+      None,
+      arguments,
+      false,
+      self,
+    );
+  }
+
   // Rewrite `import(...)` to sensible form.
   pub fn try_rewrite_dynamic_import(&self, it: &mut ast::Expression<'ast>) {
     let ast::Expression::ImportExpression(import_expr) = it else {
@@ -694,6 +728,9 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
     };
 
     let Some(rec_idx) = self.module.imports.get(&import_expr.node_id()) else {
+      if self.module_runner && import_expr.phase.is_none() {
+        self.rewrite_runtime_dynamic_import(it);
+      }
       return;
     };
 

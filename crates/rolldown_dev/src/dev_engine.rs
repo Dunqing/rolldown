@@ -330,7 +330,8 @@ impl DevEngine {
   /// `file`, an absolute path, like `render_patch` with the module as a lazy root (`l`). Only the
   /// host calls this, in process: a client request never reaches it, so the security gate of
   /// `render_patch` (a request names only module numbers the session gave out) still holds. The
-  /// module must be in the graph, as a lazy route (an `import()` of it) or as a module.
+  /// module must be in the graph, as a lazy route (an `import()` of it) or as a module, or be
+  /// the target of a proxy that `resolve_dynamic_import` handed out.
   ///
   /// A runner that does not know the epoch yet leaves out `s`. It then holds no module numbers,
   /// and the query is read as of this engine's epoch. Returns the epoch with the answer, and the
@@ -405,7 +406,7 @@ impl DevEngine {
       ));
     }
     let mut merged = false;
-    let mut result = bundler.render_patch(&have, &mut merged).await;
+    let mut result = bundler.render_patch(&have, entry.is_some(), &mut merged).await;
     if have.lazy.is_empty() || matches!(result, Ok(HmrPullResponse::Reload { .. })) {
       return result.map(|response| (response, epoch));
     }
@@ -452,6 +453,19 @@ impl DevEngine {
       self.notify_lazy_compiled(watch_files, recover_lost_update).await;
     }
     result.map(|response| (response, epoch))
+  }
+
+  /// Resolves `import(specifier)` with a specifier computed at runtime in the module with the
+  /// stable id `importer`, for a module runner. A bundled module comes back with its file, which
+  /// `render_module_runner_entry` then serves. See internal-docs/module-runner/design.md.
+  pub async fn resolve_dynamic_import(
+    &self,
+    specifier: &str,
+    importer: &str,
+  ) -> BuildResult<rolldown_common::DynamicImportResolution> {
+    self.create_error_if_closed()?;
+    let mut bundler = self.bundler.lock().await;
+    bundler.resolve_dynamic_import(specifier, importer).await
   }
 
   /// Tells the coordinator that a lazy pull ran. The coordinator always watches `watch_files`,
@@ -632,13 +646,13 @@ pub struct ModuleRunnerEntryResponse {
 }
 
 /// The session number of the module of `file`, a module runner's entry. The module must be in
-/// the graph, as a lazy route (its proxy) or as a module, so the host cannot make the engine load
-/// a file that the build never reached. See internal-docs/module-runner/design.md.
+/// the graph, as a lazy route (its proxy) or as a module, or be the target of a proxy that
+/// `resolve_dynamic_import` handed out, so the host cannot make the engine load a file that
+/// neither the build nor a module's `import()` reached. See internal-docs/module-runner/design.md.
 fn module_runner_entry_num(bundler: &Bundler, file: &str) -> BuildResult<u32> {
   let stable_id =
     ArcStr::from(rolldown_utils::stabilize_id::stabilize_id(file, &bundler.options().cwd));
-  let proxy_id = format!("{file}?rolldown-lazy=1");
-  if !bundler.has_normal_module(file) && !bundler.has_normal_module(&proxy_id) {
+  if !bundler.is_module_runner_entry(file, &stable_id) {
     return Err(
       vec![
         anyhow::anyhow!(

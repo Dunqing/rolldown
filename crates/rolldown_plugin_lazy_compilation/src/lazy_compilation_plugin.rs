@@ -11,13 +11,33 @@ use rolldown_plugin::{
 use rolldown_utils::dashmap::{FxDashMap, FxDashSet};
 
 pub type SharedLazyEntries = Arc<FxDashSet<ArcStr>>;
+/// Stable id of a target → its lazy proxy id.
+pub type SharedRuntimeEntries = Arc<FxDashMap<ArcStr, ArcStr>>;
 
 #[derive(Clone)]
 pub struct LazyCompilationContext {
   pub fetched_entries: SharedLazyEntries,
+  /// Proxies of `import()` calls with a specifier computed at runtime, which a module runner
+  /// resolved (`Bundler::resolve_dynamic_import`), by the stable id of their target. No module in
+  /// the graph imports them.
+  pub runtime_entries: SharedRuntimeEntries,
 }
 
 impl LazyCompilationContext {
+  /// Records the lazy proxy `proxy_module_id` of a module runner's `import()` with a specifier
+  /// computed at runtime (`Bundler::resolve_dynamic_import`), under the stable id of its target.
+  /// No module in the graph imports it.
+  pub fn mark_as_runtime_entry(&self, target_stable_id: &str, proxy_module_id: &str) {
+    self.runtime_entries.insert(target_stable_id.into(), proxy_module_id.into());
+  }
+
+  /// The proxy that a lazy pull of the module `target_stable_id` may scan into the graph although
+  /// no module there imports it. Only a proxy that a module runner resolved qualifies, so the
+  /// #9969 gate stays for every other module. See internal-docs/module-runner/design.md.
+  pub fn runtime_entry_proxy(&self, target_stable_id: &str) -> Option<ArcStr> {
+    self.runtime_entries.get(target_stable_id).map(|proxy| proxy.clone())
+  }
+
   /// Returns whether the id was not marked before.
   pub fn mark_as_fetched(&self, proxy_module_id: &str) -> bool {
     self.fetched_entries.insert(proxy_module_id.into())
@@ -45,6 +65,8 @@ struct OriginalResolveCall {
 pub struct LazyCompilationPlugin {
   lazy_entries: SharedLazyEntries,
   fetched_entries: SharedLazyEntries,
+  /// Shared with the bundler through `LazyCompilationContext`; the plugin itself never reads it.
+  runtime_entries: SharedRuntimeEntries,
   /// Keyed by proxy id. Each resolution of the proxy replaces the call. Like `lazy_entries`, it is
   /// never cleaned up.
   original_calls: FxDashMap<ArcStr, OriginalResolveCall>,
@@ -54,11 +76,19 @@ impl LazyCompilationPlugin {
   pub fn new() -> Self {
     let lazy_entries: SharedLazyEntries = Arc::new(FxDashSet::default());
     let fetched_entries: SharedLazyEntries = Arc::new(FxDashSet::default());
-    LazyCompilationPlugin { lazy_entries, fetched_entries, original_calls: FxDashMap::default() }
+    LazyCompilationPlugin {
+      lazy_entries,
+      fetched_entries,
+      runtime_entries: Arc::default(),
+      original_calls: FxDashMap::default(),
+    }
   }
 
   pub fn context(&self) -> LazyCompilationContext {
-    LazyCompilationContext { fetched_entries: Arc::clone(&self.fetched_entries) }
+    LazyCompilationContext {
+      fetched_entries: Arc::clone(&self.fetched_entries),
+      runtime_entries: Arc::clone(&self.runtime_entries),
+    }
   }
 }
 

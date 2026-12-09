@@ -2,6 +2,7 @@ import {
   type BindingBundleState,
   BindingDevEngine,
   type BindingDevOptions,
+  type BindingDynamicImportResolution,
   type BindingHmrUpdate,
   type BindingModuleInfo,
   type BindingModuleRunnerEntryResponse,
@@ -214,7 +215,8 @@ export class DevEngine {
    * that imports `file`, an absolute path: like `renderPatch`, with the file's
    * module as a lazy root. For the host process only: never pass a path from a
    * client request. The file must be in the module graph, as the target of an
-   * `import()` or as a module. `query` is the runner's have-set; a runner that
+   * `import()` or as a module, or be a file that {@link resolveDynamicImport}
+   * handed out. `query` is the runner's have-set; a runner that
    * does not know the engine's epoch yet leaves out `s`, and the answer gives
    * it. See `rolldown/experimental/module-runner`.
    * @experimental
@@ -237,5 +239,22 @@ export class DevEngine {
         shutdownAsyncRuntime();
       }
     }
+  }
+
+  /**
+   * Resolve `import(specifier)` with a specifier computed at runtime, for a
+   * module runner (`experimental.devMode.moduleRunner`): from the module with
+   * the stable id `importer`, the way the build resolves a dynamic import. A
+   * bundled module comes back with its `file`, which
+   * {@link renderModuleRunnerEntry} then serves even though no module imports
+   * it; an external with the id to load it by. For the host process only,
+   * like {@link renderModuleRunnerEntry}.
+   * @experimental
+   */
+  async resolveDynamicImport(
+    specifier: string,
+    importer: string,
+  ): Promise<BindingDynamicImportResolution> {
+    return unwrapBindingResult(await this.#inner.resolveDynamicImport(specifier, importer));
   }
 }

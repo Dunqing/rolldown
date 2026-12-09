@@ -4,7 +4,8 @@ use super::{Bundler, HmrMergedModule};
 use crate::hmr::hmr_stage::{HmrStage, HmrStageInput, importee_interop};
 #[cfg(feature = "experimental")]
 use rolldown_common::{
-  ClientHave, HmrPatch, HmrPullResponse, HmrSession, HmrUpdate, SharedHmrSession, WatcherChangeKind,
+  ClientHave, DynamicImportResolution, HmrPatch, HmrPullResponse, HmrSession, HmrUpdate,
+  ImportAttributes, ImportKind, Module, SharedHmrSession, WatcherChangeKind, is_lazy_proxy,
 };
 #[cfg(feature = "experimental")]
 use rolldown_error::BuildResult;
@@ -129,9 +130,14 @@ impl Bundler {
   /// Answers a client's pull, and compiles the lazy routes it asks for that are not in the graph
   /// yet. `merged` becomes `true` once such a compile merges into the graph, also when a later
   /// step fails. See `HmrStage::render_patch`.
+  ///
+  /// `module_runner_entry` is set only for the host's pull of a module runner entry
+  /// (`DevEngine::render_module_runner_entry`): only that pull may scan a proxy that
+  /// `resolve_dynamic_import` handed out. See internal-docs/module-runner/design.md.
   pub async fn render_patch(
     &mut self,
     have: &ClientHave,
+    module_runner_entry: bool,
     merged: &mut bool,
   ) -> BuildResult<HmrPullResponse<HmrPatch>> {
     let _activity = crate::utils::build_activity::BuildActivity::enter();
@@ -139,7 +145,7 @@ impl Bundler {
     let Some(mut hmr_stage) = self.hmr_stage() else {
       return Ok(HmrPullResponse::Reload { reason: "no build has run yet".to_owned() });
     };
-    hmr_stage.render_patch(have, lazy_ctx.as_ref(), merged).await
+    hmr_stage.render_patch(have, lazy_ctx.as_ref(), module_runner_entry, merged).await
   }
 
   /// Whether the graph of the last successful scan holds the normal module `module_id`.
@@ -180,6 +186,113 @@ impl Bundler {
   #[cfg(feature = "testing")]
   pub fn lose_hmr_update_for_testing(&mut self) {
     self.lost_hmr_update = true;
+  }
+
+  /// Resolves `import(specifier)` with a specifier computed at runtime in the module with the
+  /// stable id `importer`, as the build resolves a dynamic import: through the `resolveId` hooks,
+  /// `external` and the lazy compilation plugin, which gives a bundled module its lazy proxy.
+  /// The proxy needs no importer in the graph: a lazy pull of the target scans it
+  /// (`HmrStage::lazy_routes`). That opens the #9969 gate for the resolved file, so this must only
+  /// be reachable from the host process, never from a network client.
+  /// See internal-docs/module-runner/design.md.
+  #[expect(
+    clippy::needless_pass_by_ref_mut,
+    reason = "a future that holds `&Bundler` is not `Send`, and the dev engine spawns it"
+  )]
+  pub async fn resolve_dynamic_import(
+    &mut self,
+    specifier: &str,
+    importer: &str,
+  ) -> BuildResult<DynamicImportResolution> {
+    let error = |message: String| -> BuildResult<DynamicImportResolution> {
+      Err(vec![anyhow::anyhow!(message).into()].into())
+    };
+    let module_runner = self
+      .bundle_factory
+      .options
+      .experimental
+      .dev_mode
+      .as_ref()
+      .is_some_and(|dev_mode| dev_mode.module_runner == Some(true));
+    if !module_runner {
+      return error(
+        "`resolveDynamicImport` needs `experimental.devMode.moduleRunner: true`".to_owned(),
+      );
+    }
+    let plugin_driver = self.last_bundle_handle.as_ref().map(|ctx| &ctx.plugin_driver);
+    let Some(plugin_driver) = plugin_driver.filter(|_| self.cache.has_snapshot()) else {
+      return error(format!(
+        "Cannot resolve `{specifier}` from `{importer}`: no successful build is available, so there is no module graph."
+      ));
+    };
+    let modules = &self.cache.get_snapshot().module_table.modules;
+    let Some(Module::Normal(importer_module)) =
+      self.cache.module_idx_by_stable_id.get(importer).map(|idx| &modules[*idx])
+    else {
+      return error(format!("Cannot resolve `{specifier}`: no module `{importer}` in the graph."));
+    };
+    let options = &self.bundle_factory.options;
+    let resolved = crate::module_loader::resolve_utils::resolve_id(
+      options,
+      &self.bundle_factory.resolver,
+      plugin_driver,
+      &importer_module.originative_resolved_id,
+      specifier,
+      ImportKind::DynamicImport,
+      &ImportAttributes::default(),
+      None,
+    )
+    .await
+    .map_err(|err| vec![err.into()])?;
+    let resolved = match resolved {
+      Ok(resolved) => resolved,
+      // Like the build: a bare specifier that nothing resolves is an external. (With lazy
+      // compilation, its plugin turns a failed resolution into a hook error first, as in the
+      // build.)
+      Err(rolldown_resolver::ResolveError::NotFound(..))
+        if !rolldown_utils::ecmascript::is_path_like_specifier(specifier) =>
+      {
+        return Ok(DynamicImportResolution::External { id: specifier.to_string() });
+      }
+      Err(err) => {
+        return error(format!(
+          "Cannot find module `{specifier}` imported from `{}`: {err}",
+          importer_module.id
+        ));
+      }
+    };
+    if resolved.external.is_external() {
+      return Ok(DynamicImportResolution::External { id: resolved.id.to_string() });
+    }
+    let proxy_module_id = resolved.id.as_str();
+    let Some(target) = rolldown_common::lazy_proxy_target(proxy_module_id)
+      .filter(|_| is_lazy_proxy(proxy_module_id))
+    else {
+      return error(format!(
+        "Cannot load `{specifier}` imported from `{}`: `{proxy_module_id}` is not a lazy proxy (`experimental.devMode.lazy` is required).",
+        importer_module.id
+      ));
+    };
+    let stable_id = rolldown_common::ModuleId::new(target).stabilize(&options.cwd).to_string();
+    if let Some(ctx) = &self.lazy_compilation_context {
+      ctx.mark_as_runtime_entry(&stable_id, proxy_module_id);
+    }
+    Ok(DynamicImportResolution::Bundled {
+      stable_id,
+      file: target.to_string(),
+      is_node_mode: importer_module.should_consider_node_esm_spec_for_dynamic_import(),
+    })
+  }
+
+  /// Whether a module runner may pull `file` (`DevEngine::render_module_runner_entry`): the graph
+  /// holds its module or its lazy proxy, or `resolve_dynamic_import` handed out its proxy.
+  pub fn is_module_runner_entry(&self, file: &str, stable_id: &str) -> bool {
+    self.has_normal_module(file)
+      || self.has_normal_module(&format!("{file}?rolldown-lazy=1"))
+      || self
+        .lazy_compilation_context
+        .as_ref()
+        .is_some_and(|ctx| ctx.runtime_entry_proxy(stable_id).is_some())
   }
 
   fn hmr_stage(&mut self) -> Option<HmrStage<'_, rolldown_fs::OsFileSystem>> {

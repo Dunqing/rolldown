@@ -18,9 +18,13 @@ import { DevRuntime } from './runtime-extra-dev-common.js';
 
 /**
  * @typedef {{ type: 'Patch', code: string, sourcemap?: string | null } | { type: 'Reload', reason: string }} ModuleRunnerPatchResponse
+ * Where `import(specifier)` with a specifier computed at runtime goes (`DevEngine#resolveDynamicImport`):
+ * an external by `id`, or the bundled module `id` (a stable id) in `file`.
+ * @typedef {{ id: string, external: boolean, file?: string | null, isNodeMode: boolean }} ModuleRunnerDynamicImport
  * @typedef {{
  *   renderPatch(query: string): Promise<ModuleRunnerPatchResponse>,
  *   renderModuleRunnerEntry(file: string, query: string): Promise<ModuleRunnerPatchResponse & { epoch?: number, outDir?: string }>,
+ *   resolveDynamicImport?(specifier: string, importer: string): Promise<ModuleRunnerDynamicImport>,
  * }} ModuleRunnerTransport
  * @typedef {{
  *   transport: ModuleRunnerTransport,
@@ -219,8 +223,10 @@ export class ModuleRunner extends DevRuntime {
    * @override
    */
   encodeHave(updateIds, lazyIds = new Set(), nonce) {
-    const entries = [...lazyIds].filter((id) => !this.nums.has(id));
-    const known = entries.length > 0 ? new Set([...lazyIds].filter((id) => this.nums.has(id))) : lazyIds;
+    // An entry goes by its file: the engine gives it a number if it has none yet.
+    const entries = [...lazyIds].filter((id) => this.#entryFiles.has(id));
+    const known =
+      entries.length > 0 ? new Set([...lazyIds].filter((id) => !this.#entryFiles.has(id))) : lazyIds;
     let query = super.encodeHave(updateIds, known, nonce);
     if (this.epoch === undefined) query = query.replace(/^s=\d+&/, '');
     // One entry per pull: `#pullEntry` pulls it alone.
@@ -395,6 +401,58 @@ export class ModuleRunner extends DevRuntime {
     if (!this.moduleCache.has(id)) await this.beforeRun([id]);
     this.initModule(id);
     return this.loadExports(id);
+  }
+
+  /**
+   * `import(specifier)` with a specifier computed at runtime in the module `importer` (a stable
+   * id). Like Vite's module runner, it resolves from the importer, through the server: the
+   * bundler resolves it as it resolves a dynamic import in the build (`resolveId` hooks,
+   * `external`), and a bundled module comes as one payload like a lazy `import()`. Without
+   * `transport.resolveDynamicImport`, Node resolves it from the importer's file.
+   * @param {unknown} specifier
+   * @param {string} importer
+   * @returns {Promise<any>}
+   */
+  async dynamicImport(specifier, importer) {
+    // Like `import()`, which converts its argument to a string.
+    const request = String(specifier);
+    if (!this.transport.resolveDynamicImport) {
+      return this.#importFrom(nodePath.resolve(this.root, importer), request);
+    }
+    const resolved = await this.transport.resolveDynamicImport(request, importer);
+    if (resolved.external) return this.importExternal(resolved.id);
+    if (!resolved.file) {
+      throw new Error(`No file for \`${request}\` imported from \`${importer}\``);
+    }
+    // No module imports it statically or with a literal, so only the host's entry pull may scan
+    // it into the graph: pull it by its file, also when the runner has a number for it.
+    if (!this.moduleCache.has(resolved.id) && this.needsRequest(resolved.id)) {
+      await this.#pullEntry(resolved.id, resolved.file);
+    }
+    return this.requestLazy(resolved.id, resolved.isNodeMode ? 1 : 0);
+  }
+
+  /** @type {Map<string, (id: string) => Promise<any>>} */
+  #importers = new Map();
+
+  /**
+   * A native `import(specifier)` resolved from `file`, like an `import()` in that file.
+   * @param {string} file
+   * @param {string} specifier
+   * @returns {Promise<any>}
+   */
+  #importFrom(file, specifier) {
+    let importFrom = this.#importers.get(file);
+    if (!importFrom) {
+      importFrom = /** @type {(id: string) => Promise<any>} */ (
+        vm.runInThisContext('(id) => import(id)', {
+          filename: file,
+          importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+        })
+      );
+      this.#importers.set(file, importFrom);
+    }
+    return importFrom(specifier);
   }
 
   /**

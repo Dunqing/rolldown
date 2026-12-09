@@ -616,6 +616,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     &mut self,
     have: &ClientHave,
     lazy_ctx: Option<&LazyCompilationContext>,
+    module_runner_entry: bool,
     merged: &mut bool,
   ) -> BuildResult<HmrPullResponse<HmrPatch>> {
     if !self.cache.has_snapshot() {
@@ -634,10 +635,14 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
 
     let mut scanned = false;
     if !have.lazy.is_empty() {
-      let routes = self.lazy_routes(have)?;
+      let routes = self.lazy_routes(have, lazy_ctx.filter(|_| module_runner_entry))?;
       let to_scan = routes
         .iter()
         .filter_map(|route| {
+          // A proxy that a module runner resolved, which no module imports: scan it from its id.
+          if let Some(proxy_id) = &route.runtime_proxy {
+            return Some(ResolvedId { id: ModuleId::new(proxy_id.as_str()), ..Default::default() });
+          }
           let proxy = route.proxy?;
           let proxy_id =
             &self.module_table().modules[proxy].as_normal()?.originative_resolved_id.id;
@@ -649,11 +654,14 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
           // it again.
           let missing_or_marked =
             route.target.is_none_or(|target| self.cache.fetch_when_reached.contains(&target));
-          (missing_or_marked || queued || deleted).then_some(proxy)
+          (missing_or_marked || queued || deleted)
+            .then(|| self.module_table().modules[proxy].as_normal())
+            .flatten()
+            .map(|proxy| proxy.originative_resolved_id.clone())
         })
         .collect::<Vec<_>>();
       if !to_scan.is_empty() {
-        self.scan_lazy_routes(&to_scan, lazy_ctx, merged).await?;
+        self.scan_lazy_routes(to_scan, lazy_ctx, merged).await?;
         scanned = true;
       }
     }
@@ -719,7 +727,17 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
   /// Maps each number of `have.lazy` to its target and its proxy. The numbers come from the
   /// session and the modules from the graph, so a request can never make the server resolve a
   /// path it sends (#9969).
-  fn lazy_routes(&self, have: &ClientHave) -> BuildResult<Vec<LazyRoute>> {
+  ///
+  /// A number whose target and proxy are both missing is served only when a module runner
+  /// resolved the proxy (`Bundler::resolve_dynamic_import`, `LazyCompilationContext::
+  /// runtime_entry_proxy`): no module imports it, so the pull scans it. The caller passes
+  /// `lazy_ctx` only for the host's module runner entry pull, so a page's pull never scans such a
+  /// proxy. See internal-docs/module-runner/design.md.
+  fn lazy_routes(
+    &self,
+    have: &ClientHave,
+    lazy_ctx: Option<&LazyCompilationContext>,
+  ) -> BuildResult<Vec<LazyRoute>> {
     let session = self.session.lock();
     let modules = &self.module_table().modules;
     let module_of = |id: &str| {
@@ -738,8 +756,12 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
         // `ClientHave::parse_query` rejected every number the session did not give out.
         let id = session.id_of(num).expect("the query names only known numbers");
         write_lazy_proxy_id(&mut proxy_id, id);
-        let route = LazyRoute { target: module_of(id), proxy: module_of(&proxy_id) };
+        let mut route =
+          LazyRoute { target: module_of(id), proxy: module_of(&proxy_id), runtime_proxy: None };
         if route.target.is_none() && route.proxy.is_none() {
+          route.runtime_proxy = lazy_ctx.and_then(|lazy_ctx| lazy_ctx.runtime_entry_proxy(id));
+        }
+        if route.target.is_none() && route.proxy.is_none() && route.runtime_proxy.is_none() {
           return Err(
             vec![anyhow::anyhow!("Lazy entry module not found in cache. module_id={id}").into()]
               .into(),
@@ -756,15 +778,11 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
   /// file of another route must not fail this one.
   async fn scan_lazy_routes(
     &mut self,
-    proxies: &[ModuleIdx],
+    resolved_ids: Vec<ResolvedId>,
     lazy_ctx: Option<&LazyCompilationContext>,
     merged: &mut bool,
   ) -> BuildResult<()> {
-    let resolved_ids = proxies
-      .iter()
-      .filter_map(|proxy| self.module_table().modules[*proxy].as_normal())
-      .map(|proxy| proxy.originative_resolved_id.clone())
-      .collect::<Vec<_>>();
+    let routes = resolved_ids.len();
     let newly_fetched = lazy_ctx.map_or_else(Vec::new, |lazy_ctx| {
       resolved_ids
         .iter()
@@ -823,7 +841,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       .await?;
     tracing::debug!(
       target: "hmr",
-      routes = proxies.len(),
+      routes,
       scan_time = ?phase_start.elapsed(),
       "render_patch: scanned lazy routes"
     );
@@ -1299,6 +1317,9 @@ struct LazyRoute {
   target: Option<ModuleIdx>,
   /// The lazy proxy that stands for `target`. `None` when nothing calls `import()` on it.
   proxy: Option<ModuleIdx>,
+  /// The id of the proxy that a module runner resolved, when neither `target` nor `proxy` is in
+  /// the graph.
+  runtime_proxy: Option<ArcStr>,
 }
 
 /// A client's have-set read against the session.

@@ -302,6 +302,43 @@ impl BindingDevEngine {
     })
   }
 
+  /// Resolves `import(specifier)` with a specifier computed at runtime in the module with the
+  /// stable id `importer`, for a module runner: an external, or a bundled module with its file,
+  /// which `renderModuleRunnerEntry` serves. For the host only, like `renderModuleRunnerEntry`.
+  #[napi]
+  pub fn resolve_dynamic_import<'env>(
+    &self,
+    env: &'env Env,
+    specifier: String,
+    importer: String,
+  ) -> napi::Result<PromiseRaw<'env, BindingResult<BindingDynamicImportResolution>>> {
+    let inner = Arc::clone(&self.inner);
+    let cwd = Arc::<Path>::clone(&self.cwd);
+    spawn_boxed_future(env, async move {
+      Ok(match inner.resolve_dynamic_import(&specifier, &importer).await {
+        Ok(rolldown_common::DynamicImportResolution::Bundled { stable_id, file, is_node_mode }) => {
+          Either::B(BindingDynamicImportResolution {
+            id: stable_id,
+            external: false,
+            file: Some(file),
+            is_node_mode,
+          })
+        }
+        Ok(rolldown_common::DynamicImportResolution::External { id }) => {
+          Either::B(BindingDynamicImportResolution {
+            id,
+            external: true,
+            file: None,
+            is_node_mode: false,
+          })
+        }
+        Err(errors) => Either::A(BindingErrors::new(
+          errors.iter().map(|diagnostic| to_binding_error(diagnostic, cwd.to_path_buf())).collect(),
+        )),
+      })
+    })
+  }
+
   /// Same data the plugin-context `getModuleInfo` returns, readable from the engine
   /// handle at any time (no hook context needed).
   #[napi]
@@ -344,6 +381,18 @@ pub enum BindingModuleRunnerEntryResponse {
   Reload {
     reason: String,
   },
+}
+
+/// Where a module runner's `import()` with a specifier computed at runtime goes.
+#[napi(object)]
+pub struct BindingDynamicImportResolution {
+  /// The registry id: the stable id of a bundled module, or the id of an external.
+  pub id: String,
+  pub external: bool,
+  /// The file of a bundled module, for `renderModuleRunnerEntry`.
+  pub file: Option<String>,
+  /// `isNodeMode` of `requestLazy`: the importer follows Node's interop for a CommonJS importee.
+  pub is_node_mode: bool,
 }
 
 #[napi(object)]
