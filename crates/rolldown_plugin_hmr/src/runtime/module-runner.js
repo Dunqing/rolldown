@@ -10,7 +10,7 @@
 // run through `initModule`, so a subclass can replace any module, bundled or external, by
 // overriding `initModule` / `loadExports` (that is how a test runner adds mocks), and `reset()`
 // makes every bundled module run again on its next import.
-import { createRequire } from 'node:module';
+import { createRequire, isBuiltin } from 'node:module';
 import nodePath from 'node:path';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
@@ -30,6 +30,8 @@ import { DevRuntime } from './runtime-extra-dev-common.js';
  *   transport: ModuleRunnerTransport,
  *   root?: string,
  *   outDir?: string,
+ *   uninitializedExportsAsUndefined?: boolean,
+ *   commonJsGlobalsInEsm?: boolean,
  * }} ModuleRunnerOptions
  */
 
@@ -51,6 +53,20 @@ export class ModuleRunner extends DevRuntime {
    */
   outDir;
   /**
+   * Whether reading an export before its declaration ran (an import cycle) gives `undefined`
+   * instead of throwing a `ReferenceError`, as with Vite's SSR transform, whose export getters
+   * catch the error "for backward compat". Off by default: an ES module throws.
+   * See internal-docs/module-runner/design.md.
+   * @type {boolean}
+   */
+  uninitializedExportsAsUndefined;
+  /**
+   * Whether an ES module gets `require`, `__filename` and `__dirname` too, as in Vitest's classic
+   * runner. A CommonJS module always gets them. Off by default: as in Node, an ES module has none.
+   * @type {boolean}
+   */
+  commonJsGlobalsInEsm;
+  /**
    * Externals loaded by `loadExternal`, by id. They live outside `moduleCache` so `reset()`
    * keeps them, like Node keeps its own module cache.
    * @type {Map<string, any>}
@@ -66,8 +82,6 @@ export class ModuleRunner extends DevRuntime {
   #loadingExternals = new Map();
   /** @type {Map<string, object>} */
   #importMetas = new Map();
-  /** @type {((id: string) => Promise<any>) | undefined} */
-  #importFromRoot;
   /**
    * The files of the entries that `import()` pulls before the runner has their number, by
    * stable id.
@@ -90,6 +104,8 @@ export class ModuleRunner extends DevRuntime {
     this.transport = options.transport;
     this.root = options.root ?? process.cwd();
     this.outDir = options.outDir;
+    this.uninitializedExportsAsUndefined = options.uninitializedExportsAsUndefined ?? false;
+    this.commonJsGlobalsInEsm = options.commonJsGlobalsInEsm ?? false;
     this.hooks = {
       createModuleHotContext: () => undefined,
       onModuleCacheRemoval: () => {},
@@ -380,35 +396,57 @@ export class ModuleRunner extends DevRuntime {
 
   /**
    * Load an external before the factories that read it run, and register it under its id.
+   * The first importer that loads an id decides what it resolves to: the registry holds one
+   * module per id.
    * @param {string} id
+   * @param {string} [importer] the stable id of the module that imports it
    */
-  async loadExternal(id) {
+  async loadExternal(id, importer) {
     if (this.externals.has(id) || this.externalErrors.has(id)) return;
+    await this.#load(id, importer);
+  }
+
+  /**
+   * Loads an external, or waits for the load of it that is on the way. An earlier error stays
+   * in `externalErrors` until this load settles.
+   * @param {string} id
+   * @param {string | undefined} importer
+   * @returns {Promise<void>}
+   */
+  #load(id, importer) {
     let loading = this.#loadingExternals.get(id);
     if (!loading) {
-      loading = this.importNative(id).then(
-        (namespace) => {
-          this.externals.set(id, namespace);
-          this.#loadingExternals.delete(id);
-        },
-        // Not fatal for the payload: a runner may replace the module (a mock of a module that
-        // does not exist). `initModule` throws the error if the module itself is run.
-        (error) => {
-          this.externalErrors.set(id, error);
-          this.#loadingExternals.delete(id);
-        },
-      );
+      loading = this.importNative(id, importer)
+        .then(
+          (namespace) => {
+            this.externals.set(id, namespace);
+            this.externalErrors.delete(id);
+          },
+          // Not fatal for the payload: a runner may replace the module (a mock of a module that
+          // does not exist). `initModule` throws the error if the module itself is run.
+          (error) => {
+            this.externalErrors.set(id, error);
+          },
+        )
+        .finally(() => this.#loadingExternals.delete(id));
       this.#loadingExternals.set(id, loading);
     }
-    await loading;
+    return loading;
   }
 
   /**
    * `import('<external>')` in a bundled module.
    * @param {string} id
+   * @param {string} [importer] the stable id of the module that imports it
    */
-  async importExternal(id) {
-    await this.loadExternal(id);
+  async importExternal(id, importer) {
+    // Like Node, which does not keep a failed load: a later `import()` tries again (the file may
+    // exist now). A replacement (a mock) of the module stays.
+    if (!this.externals.has(id) && !this.moduleCache.has(id)) {
+      await this.#loadingExternals.get(id);
+      if (this.externalErrors.has(id)) await this.#load(id, importer);
+    }
+    await this.loadExternal(id, importer);
     // Like a lazy boundary: a runner may replace the external (a mock registered after the
     // importing module started, as `vi.mock` hoisting does).
     if (!this.moduleCache.has(id)) await this.beforeRun([id]);
@@ -430,10 +468,25 @@ export class ModuleRunner extends DevRuntime {
     // Like `import()`, which converts its argument to a string.
     const request = String(specifier);
     if (!this.transport.resolveDynamicImport) {
-      return this.#importFrom(nodePath.resolve(this.root, importer), request);
+      return this.#importFrom(this.#resolveFrom(importer), request);
     }
-    const resolved = await this.transport.resolveDynamicImport(request, importer);
-    if (resolved.external) return this.importExternal(resolved.id);
+    let resolved;
+    try {
+      resolved = await this.transport.resolveDynamicImport(request, importer);
+    } catch (error) {
+      // Like a native `import()` of a module that does not exist. Other errors (a plugin that
+      // threw) keep their own code.
+      if (
+        error instanceof Error &&
+        !('code' in error) &&
+        Object.isExtensible(error) &&
+        /\bCannot find module\b/.test(error.message)
+      ) {
+        Object.assign(error, { code: 'ERR_MODULE_NOT_FOUND' });
+      }
+      throw error;
+    }
+    if (resolved.external) return this.importExternal(resolved.id, importer);
     if (!resolved.file) {
       throw new Error(`No file for \`${request}\` imported from \`${importer}\``);
     }
@@ -451,7 +504,8 @@ export class ModuleRunner extends DevRuntime {
   #importers = new Map();
 
   /**
-   * A native `import(specifier)` resolved from `file`, like an `import()` in that file.
+   * A native `import(specifier)` resolved from `file`, like an `import()` in that file (Node's
+   * errors name the file too). One small script per file.
    * @param {string} file
    * @param {string} specifier
    * @returns {Promise<any>}
@@ -479,8 +533,31 @@ export class ModuleRunner extends DevRuntime {
    */
   __exportAll = (all, flags = 0) => {
     const target = Object.setPrototypeOf({}, null);
+    const orUndefined = this.uninitializedExportsAsUndefined;
     for (const name in all) {
-      Object.defineProperty(target, name, { get: all[name], enumerable: true, configurable: true });
+      const getter = all[name];
+      Object.defineProperty(target, name, {
+        get: orUndefined
+          ? () => {
+              try {
+                return getter();
+              } catch (error) {
+                // Only the binding's TDZ error; anything else (a lazy namespace that runs a
+                // module) is not hidden.
+                if (
+                  error instanceof ReferenceError &&
+                  / before initialization$/.test(error.message) &&
+                  !this.#bodyErrors.has(error)
+                ) {
+                  return undefined;
+                }
+                throw error;
+              }
+            }
+          : getter,
+        enumerable: true,
+        configurable: true,
+      });
     }
     if (!(flags & 1)) Object.defineProperty(target, Symbol.toStringTag, { value: 'Module' });
     return flags & 2 ? target : Object.preventExtensions(target);
@@ -514,6 +591,13 @@ export class ModuleRunner extends DevRuntime {
    * @type {Map<string, unknown>}
    */
   moduleErrors = new Map();
+
+  /**
+   * Errors that module bodies threw, so that `uninitializedExportsAsUndefined` does not hide a
+   * body's own TDZ error that an export getter passes on (a lazy namespace runs the body).
+   * @type {WeakSet<object>}
+   */
+  #bodyErrors = new WeakSet();
 
   /**
    * @param {string} id
@@ -556,6 +640,7 @@ export class ModuleRunner extends DevRuntime {
       result = /** @type {unknown} */ (factory(id));
     } catch (error) {
       this.moduleErrors.set(id, error);
+      if (typeof error === 'object' && error !== null) this.#bodyErrors.add(error);
       throw error;
     }
     if (result instanceof Promise) {
@@ -579,15 +664,64 @@ export class ModuleRunner extends DevRuntime {
    * How an external is loaded. Override to resolve another way (for example with the test
    * runner's own rules).
    * @param {string} id
+   * @param {string} [importer] the stable id of the module that imports it
    */
-  importNative(id) {
+  importNative(id, importer) {
     if (nodePath.isAbsolute(id)) return import(pathToFileURL(id).href);
-    // ESM resolution (`import` conditions) from the root, like an `import` in a file there.
-    this.#importFromRoot ??= vm.runInThisContext('(id) => import(id)', {
-      filename: nodePath.join(this.root, '__rolldown_module_runner__.js'),
-      importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
-    });
-    return /** @type {(id: string) => Promise<any>} */ (this.#importFromRoot)(id);
+    // ESM resolution (`import` conditions) from the importer, like an `import` in its file, or
+    // from the root when the importer is not a file (a virtual module).
+    return this.#importFrom(this.#resolveFrom(importer), id);
+  }
+
+  /**
+   * The file of the module with this stable id: without its query, and `undefined` for a
+   * virtual module (`\0`, which a stable id may spell as `\\0`).
+   * @param {string} id
+   * @returns {string | undefined}
+   */
+  #fileOf(id) {
+    if (id.startsWith('\0') || id.startsWith('\\0')) return undefined;
+    const query = id.indexOf('?');
+    return nodePath.resolve(this.root, query === -1 ? id : id.slice(0, query));
+  }
+
+  /**
+   * The file an external that `importer` imports resolves from.
+   * @param {string | undefined} importer
+   */
+  #resolveFrom(importer) {
+    return (
+      (importer === undefined ? undefined : this.#fileOf(importer)) ??
+      nodePath.join(this.root, '__rolldown_module_runner__.js')
+    );
+  }
+
+  /** @type {Map<string, NodeJS.Require>} */
+  #requires = new Map();
+
+  /**
+   * A read of `require`, `__filename` or `__dirname` in the module with this stable id: the
+   * module's own, as in Node. An ES module gets them only with `commonJsGlobalsInEsm`; otherwise
+   * the read is a read of the global, as without the runner.
+   * @param {string} id
+   * @param {'require' | '__filename' | '__dirname'} name
+   * @param {number} [flags] `1` an ES module, `2` the read is `typeof <name>`
+   */
+  commonJsGlobal(id, name, flags = 0) {
+    if (flags & 1 && !this.commonJsGlobalsInEsm) {
+      if (name in globalThis) return /** @type {any} */ (globalThis)[name];
+      if (flags & 2) return undefined;
+      throw new ReferenceError(`${name} is not defined`);
+    }
+    const filename = this.#fileOf(id) ?? nodePath.join(this.root, '__rolldown_module_runner__.js');
+    if (name === '__filename') return filename;
+    if (name === '__dirname') return nodePath.dirname(filename);
+    let require = this.#requires.get(id);
+    if (!require) {
+      require = createRequire(filename);
+      this.#requires.set(id, require);
+    }
+    return require;
   }
 
   /**
@@ -597,7 +731,7 @@ export class ModuleRunner extends DevRuntime {
   importMeta(id) {
     let meta = this.#importMetas.get(id);
     if (!meta) {
-      const filename = nodePath.resolve(this.root, id);
+      const filename = this.#fileOf(id) ?? nodePath.resolve(this.root, id);
       const url = pathToFileURL(filename).href;
       meta = this.createImportMeta(id, { url, filename, dirname: nodePath.dirname(filename) });
       this.#importMetas.set(id, meta);
@@ -615,7 +749,13 @@ export class ModuleRunner extends DevRuntime {
     return {
       ...base,
       /** @param {string} specifier */
-      resolve: (specifier) => pathToFileURL(createRequire(base.filename).resolve(specifier)).href,
+      // CommonJS resolution (no `import` conditions); only a builtin resolves as in Node.
+      resolve: (specifier) =>
+        isBuiltin(specifier)
+          ? specifier.startsWith('node:')
+            ? specifier
+            : `node:${specifier}`
+          : pathToFileURL(createRequire(base.filename).resolve(specifier)).href,
     };
   }
 }

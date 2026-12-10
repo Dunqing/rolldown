@@ -431,7 +431,15 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
     );
     self.generated_load_exports_stmts.insert(importee.idx, stmt);
     if !self.generated_static_import_stmts_from_external.contains_key(&importee.idx) {
-      let preload = self.make_runtime_call_with_id("loadExternal", id);
+      // The importer goes along: a bare external resolves from the module that imports it, as
+      // in Node, not from the payload or the root.
+      let importer = ast::Expression::new_string_literal(
+        SPAN,
+        Str::from_str_in(&self.module.stable_id, self),
+        None,
+        self,
+      );
+      let preload = self.make_runtime_call_with_id_and_arg("loadExternal", id, importer);
       let preload = ast::Expression::new_await_expression(SPAN, preload, self);
       self
         .generated_static_import_stmts_from_external
@@ -453,6 +461,146 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
     Expression::new_call_with_arg(
       Expression::new_member_access_expr("__rolldown_runtime__", method, self),
       ast::Expression::new_string_literal(SPAN, Str::from_str_in(id, self), None, self),
+      false,
+      self,
+    )
+  }
+
+  /// `__rolldown_runtime__.<method>("<id>", <arg>)`
+  pub fn make_runtime_call_with_id_and_arg(
+    &self,
+    method: &str,
+    id: &str,
+    arg: ast::Expression<'ast>,
+  ) -> ast::Expression<'ast> {
+    ast::Expression::new_call_expression(
+      SPAN,
+      Expression::new_member_access_expr("__rolldown_runtime__", method, self),
+      None,
+      oxc::allocator::Vec::from_array_in(
+        [
+          ast::Argument::from(ast::Expression::new_string_literal(
+            SPAN,
+            Str::from_str_in(id, self),
+            None,
+            self,
+          )),
+          ast::Argument::from(arg),
+        ],
+        self,
+      ),
+      false,
+      self,
+    )
+  }
+
+  /// Module runner mode: a read of the global `require`, `__filename` or `__dirname` becomes
+  /// `__rolldown_runtime__.commonJsGlobal(__rolldown_module_id__, "<name>"[, flags])`, the
+  /// module's own value, as in Node, not the payload's (which has none). Flags: `1` the module is
+  /// an ES module (the runner decides whether it gets the value), `2` the read is `typeof <name>`
+  /// (no `ReferenceError`). A `require(...)` call is left to `try_rewrite_require` and
+  /// `rewrite_require_callee`. See internal-docs/module-runner/design.md, principle 8.
+  pub fn rewrite_common_js_global(
+    &self,
+    it: &mut ast::Expression<'ast>,
+    ctx: &oxc_traverse::TraverseCtx<'ast, ()>,
+  ) -> bool {
+    if !self.module_runner {
+      return false;
+    }
+    let ast::Expression::Identifier(ident) = it else {
+      return false;
+    };
+    let name = ident.name.as_str();
+    if !matches!(name, "require" | "__filename" | "__dirname")
+      || !ident.is_global_reference(ctx.scoping())
+    {
+      return false;
+    }
+    // `typeof (x)` too
+    let parent = ctx.ancestors().find(|ancestor| {
+      !matches!(ancestor, oxc_traverse::Ancestor::ParenthesizedExpressionExpression(_))
+    });
+    let is_typeof = match parent {
+      Some(oxc_traverse::Ancestor::CallExpressionCallee(_)) if name == "require" => {
+        return false;
+      }
+      Some(oxc_traverse::Ancestor::UnaryExpressionArgument(unary)) => {
+        *unary.operator() == ast::UnaryOperator::Typeof
+      }
+      _ => false,
+    };
+    *it = self.make_common_js_global_call(name, is_typeof);
+    true
+  }
+
+  /// Module runner mode: `require(...)` that `try_rewrite_require` left as it is (an external, a
+  /// computed specifier) calls the module's own `require`. An assignment to `require`,
+  /// `__filename` or `__dirname` is not rewritten (it throws in the strict payload).
+  pub fn rewrite_require_callee(
+    &self,
+    it: &mut ast::Expression<'ast>,
+    ctx: &oxc_traverse::TraverseCtx<'ast, ()>,
+  ) {
+    if !self.module_runner {
+      return;
+    }
+    let call_expr = match it {
+      ast::Expression::CallExpression(call_expr) => call_expr,
+      // `require?.(...)`
+      ast::Expression::ChainExpression(chain) => match &mut chain.expression {
+        ast::ChainElement::CallExpression(call_expr) => call_expr,
+        _ => return,
+      },
+      _ => return,
+    };
+    if call_expr
+      .callee
+      .as_identifier()
+      .is_some_and(|id| id.name == CJS_REQUIRE_REF_STR && id.is_global_reference(ctx.scoping()))
+    {
+      call_expr.callee = self.make_common_js_global_call("require", false);
+    }
+  }
+
+  fn make_common_js_global_call(&self, name: &str, is_typeof: bool) -> ast::Expression<'ast> {
+    // A script (no ESM or CommonJS syntax) is CommonJS in Node unless its file says ESM.
+    let is_esm = match self.module.exports_kind {
+      rolldown_common::ExportsKind::Esm => true,
+      rolldown_common::ExportsKind::CommonJs => false,
+      rolldown_common::ExportsKind::None => self.module.ecma_view.def_format.is_esm(),
+    };
+    let flags = u8::from(is_esm) | (u8::from(is_typeof) << 1);
+    let mut arguments = oxc::allocator::Vec::from_array_in(
+      [
+        ast::Argument::from(Expression::new_id_ref_expr(
+          SPAN,
+          crate::hmr::utils::MODULE_ID_PARAM_FOR_HMR,
+          self,
+        )),
+        ast::Argument::from(ast::Expression::new_string_literal(
+          SPAN,
+          Str::from_str_in(name, self),
+          None,
+          self,
+        )),
+      ],
+      self,
+    );
+    if flags != 0 {
+      let raw = flags.to_string();
+      arguments.push(ast::Argument::from(Expression::new_numeric_literal(
+        SPAN,
+        f64::from(flags),
+        Some(Str::from_str_in(&raw, self)),
+        self,
+      )));
+    }
+    ast::Expression::new_call_expression(
+      SPAN,
+      Expression::new_member_access_expr("__rolldown_runtime__", "commonJsGlobal", self),
+      None,
+      arguments,
       false,
       self,
     )
@@ -743,7 +891,9 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
       // Module runner mode: `import('<external>')` -> `__rolldown_runtime__.importExternal(id)`,
       // so a runner resolves and can replace it.
       Module::External(ext) if self.module_runner => {
-        *it = self.make_runtime_call_with_id("importExternal", ext.id.as_str());
+        let importer =
+          Expression::new_id_ref_expr(SPAN, crate::hmr::utils::MODULE_ID_PARAM_FOR_HMR, self);
+        *it = self.make_runtime_call_with_id_and_arg("importExternal", ext.id.as_str(), importer);
         return;
       }
       // Not a normal module, skip
@@ -826,6 +976,8 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
       && id_ref.name == CJS_REQUIRE_REF_STR
       && id_ref.is_global_reference(scoping)
       && !ctx.parent().is_call_expression()
+      // Module runner mode: `rewrite_common_js_global`.
+      && !self.module_runner
     {
       *it = Expression::new_member_access_expr("__rolldown_runtime__", "loadExports", self);
     }

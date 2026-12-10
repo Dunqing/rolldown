@@ -125,7 +125,9 @@ test(
     expect(payloads).toHaveLength(1);
     expect(payloads[0]).toMatch(/registerFactory\("greet\.js"/);
     expect(payloads[0]).toMatch(/registerFactory\("nested\/meta\.js"/);
-    expect(payloads[0]).toContain('await __rolldown_runtime__.loadExternal("node:path")');
+    expect(payloads[0]).toContain(
+      'await __rolldown_runtime__.loadExternal("node:path", "a.test.js")',
+    );
     expect(payloads[0]).not.toMatch(/import \* as/);
     expect(payloads[0]).not.toContain('import.meta');
 
@@ -251,6 +253,81 @@ test(
     runner.reset();
     runner.markStale(['a.test.js'], update.gen);
     expect(runner.sourceMaps.size).toBe(1);
+  },
+);
+
+test(
+  'externals resolve from their importer; CommonJS globals; uninitialized export reads',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const { dir, ModuleRunner, transport } = await setup(
+      {
+        // `dep` is installed only in `pkg`, as a devDependency of a workspace package is.
+        'pkg/node_modules/dep/package.json': `{ "name": "dep", "type": "module", "exports": "./index.js" }`,
+        'pkg/node_modules/dep/index.js': `export default 'dep';`,
+        'pkg/uses-dep.js': `import dep from 'dep'; export default dep;`,
+        'root-dep.js': `import dep from 'dep'; export default dep;`,
+        'globals.test.js': `
+          import cjs from './cjs.cjs';
+          export const esm = [typeof require, typeof (__filename), typeof __dirname];
+          export const esmFile = typeof __filename === 'string' ? __filename : undefined;
+          export const read = () => __dirname;
+          export const sep = () => require('node:path').sep;
+          export { cjs };
+        `,
+        'cjs.cjs': `module.exports = { file: __filename, dir: __dirname, sep: require('node:path').sep, optional: require?.('node:path').sep };`,
+        // b -> a -> b: a reads b's binding before b's body declared it.
+        'cycle.test.js': `import './b.js'; import { seen } from './a.js'; export default seen;`,
+        'a.js': `import { bConst } from './b.js'; export const seen = [bConst];`,
+        'b.js': `import './a.js'; export const bConst = 1;`,
+      },
+      ['root-dep.js', 'pkg/uses-dep.js', 'globals.test.js', 'cycle.test.js'],
+      onTestFinished,
+      {},
+      [
+        {
+          name: 'external-dep',
+          resolveId: (id: string) => (id === 'dep' ? { id, external: true } : null),
+        },
+      ],
+    );
+    const runner = new ModuleRunner({ transport, root: dir });
+    // From the importer's file: the root has no `dep`, `pkg` has.
+    expect((await runner.import(path.join(dir, 'pkg/uses-dep.js'))).default).toBe('dep');
+    const fromRoot = new ModuleRunner({ transport, root: dir });
+    await expect(fromRoot.import(path.join(dir, 'root-dep.js'))).rejects.toThrow(
+      /Cannot find package 'dep'/,
+    );
+
+    // A CommonJS module always has its own `require`, `__filename` and `__dirname`; an ES module
+    // has them only with `commonJsGlobalsInEsm`.
+    const globals = await runner.import(path.join(dir, 'globals.test.js'));
+    expect(globals.cjs).toEqual({
+      file: path.join(dir, 'cjs.cjs'),
+      dir,
+      sep: path.sep,
+      optional: path.sep,
+    });
+    expect(globals.esm).toEqual(['undefined', 'undefined', 'undefined']);
+    expect(globals.read).toThrow(new ReferenceError('__dirname is not defined'));
+    const withGlobals = new ModuleRunner({ transport, root: dir, commonJsGlobalsInEsm: true });
+    const esm = await withGlobals.import(path.join(dir, 'globals.test.js'));
+    expect(esm.esm).toEqual(['function', 'string', 'string']);
+    expect(esm.esmFile).toBe(path.join(dir, 'globals.test.js'));
+    expect(esm.read()).toBe(dir);
+    expect(esm.sep()).toBe(path.sep);
+
+    // Reading an export before its declaration ran throws, as in Node, unless the runner reads it
+    // as `undefined`, as Vite's SSR transform does.
+    await expect(runner.import(path.join(dir, 'cycle.test.js'))).rejects.toThrow(
+      /Cannot access 'bConst' before initialization/,
+    );
+    const lenient = new ModuleRunner({
+      transport,
+      root: dir,
+      uninitializedExportsAsUndefined: true,
+    });
+    expect((await lenient.import(path.join(dir, 'cycle.test.js'))).default).toEqual([undefined]);
   },
 );
 

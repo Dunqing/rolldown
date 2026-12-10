@@ -325,8 +325,12 @@ impl<'ast> Traverse<'ast, ()> for HmrAstFinalizer<'_, 'ast> {
       return;
     }
 
+    if self.rewrite_common_js_global(node, ctx) {
+      return;
+    }
     self.try_rewrite_dynamic_import(node);
     self.try_rewrite_require(node, ctx);
+    self.rewrite_require_callee(node, ctx);
     self.rewrite_import_meta_hot(node);
     // `import.meta` is visited before its parent: leave `import.meta.hot` to the rewrite above.
     let is_hot_object = matches!(
