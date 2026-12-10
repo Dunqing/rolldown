@@ -43,6 +43,9 @@ pub struct CoordinatorState {
 pub struct DevEngine {
   coordinator_sender: CoordinatorSender,
   bundler: Arc<Mutex<Bundler>>,
+  /// The bundler's options. They are fixed for the life of the `Bundler`, so reading them needs
+  /// no bundler lock, which a scan can hold for a long time.
+  options: Arc<NormalizedBundlerOptions>,
   /// Shared dev context, kept so out-of-coordinator entry points (e.g.
   /// `render_patch`) can reach `options.on_additional_assets`.
   dev_context: Arc<DevContext>,
@@ -75,6 +78,7 @@ impl DevEngine {
     let module_infos = bundler.module_infos();
     let module_side_effects_overrides = bundler.module_side_effects_overrides();
     let cwd = bundler.options().cwd.clone();
+    let bundler_options = Arc::clone(bundler.options());
     let bundler = Arc::new(Mutex::new(bundler));
 
     let normalized_options = normalize_dev_options(options);
@@ -109,6 +113,7 @@ impl DevEngine {
     Ok(Self {
       coordinator_sender: coordinator_tx,
       bundler,
+      options: bundler_options,
       dev_context: Arc::clone(&ctx),
       coordinator_state: Mutex::new(CoordinatorState {
         coordinator: Some(coordinator),
@@ -342,7 +347,7 @@ impl DevEngine {
     file: &str,
     query: &str,
   ) -> BuildResult<ModuleRunnerEntryResponse> {
-    let options = Arc::clone(self.bundler.lock().await.options());
+    let options = Arc::clone(&self.options);
     let module_runner = options
       .experimental
       .dev_mode
@@ -522,8 +527,8 @@ impl DevEngine {
   }
 
   /// Returns a clone of the shared normalized bundler options
-  pub async fn bundler_options(&self) -> Arc<NormalizedBundlerOptions> {
-    Arc::clone(self.bundler.lock().await.options())
+  pub fn bundler_options(&self) -> Arc<NormalizedBundlerOptions> {
+    Arc::clone(&self.options)
   }
 
   #[cfg(feature = "testing")]
