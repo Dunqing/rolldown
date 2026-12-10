@@ -468,20 +468,18 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     // in. Dep identity is part of the compared code (internal imports print as
     // `loadExports("<dep stable id>")`), so a resolution shift under an unchanged
     // source is still pushed.
-    let recheck_inputs = changed_modules
+    let recheck_modules = changed_modules
       .iter()
-      .filter(|module_idx| pre_rebuild.renders.contains_key(*module_idx))
-      .filter_map(|module_idx| {
-        self.module_table().modules[*module_idx].as_normal()?;
-        let ecma_ast = self.index_ecma_ast()[*module_idx].as_ref()?;
-        Some(ModuleRenderInput { idx: *module_idx, ecma_ast: ecma_ast.clone_with_another_arena() })
-      })
+      .copied()
+      .filter(|module_idx| pre_rebuild.renders.contains_key(module_idx))
+      .filter(|module_idx| self.has_render_input(*module_idx))
       .collect::<Vec<_>>();
-    let cache_renders = recheck_inputs.len() <= MAX_CACHED_RECHECK_RENDERS;
-    let (output_unchanged_modules, rerendered_factories): (FxHashSet<_>, Vec<_>) = recheck_inputs
+    let cache_renders = recheck_modules.len() <= MAX_CACHED_RECHECK_RENDERS;
+    // Clone each AST on the rayon thread that renders it.
+    let (output_unchanged_modules, rerendered_factories): (FxHashSet<_>, Vec<_>) = recheck_modules
       .into_par_iter()
-      .map(|render_input| {
-        let module_idx = render_input.idx;
+      .map(|module_idx| {
+        let render_input = self.module_render_input(module_idx);
         let (code, map) = self.render_module_code(render_input, cache_renders);
         if pre_rebuild.renders[&module_idx] == code {
           Either::Left(module_idx)
@@ -1224,25 +1222,22 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     // removes it. The modules in `resend_modules` skip the render too: no update made the content
     // that the graph holds stale.
     if !last_build_errored {
-      let render_inputs = module_idxs
+      let render_modules = module_idxs
         .iter()
-        .filter(|module_idx| !hook_selected_modules.contains(*module_idx))
-        .filter_map(|module_idx| {
-          let module = modules[*module_idx].as_normal()?;
-          if self.resend_modules.contains_key(&module.id) {
-            return None;
-          }
-          let ecma_ast = self.index_ecma_ast()[*module_idx].as_ref()?;
-          Some(ModuleRenderInput {
-            idx: *module_idx,
-            ecma_ast: ecma_ast.clone_with_another_arena(),
-          })
+        .copied()
+        .filter(|module_idx| !hook_selected_modules.contains(module_idx))
+        .filter(|module_idx| {
+          modules[*module_idx]
+            .as_normal()
+            .is_some_and(|module| !self.resend_modules.contains_key(&module.id))
         })
+        .filter(|module_idx| self.has_render_input(*module_idx))
         .collect::<Vec<_>>();
-      let renders = render_inputs
+      // Clone each AST on the rayon thread that renders it.
+      let renders = render_modules
         .into_par_iter()
-        .map(|render_input| {
-          let module_idx = render_input.idx;
+        .map(|module_idx| {
+          let render_input = self.module_render_input(module_idx);
           (module_idx, self.render_module_code(render_input, false).0)
         })
         .collect::<Vec<_>>();
@@ -1268,22 +1263,32 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     before: &FxHashMap<ModuleIdx, String>,
   ) -> bool {
     let modules = &self.module_table().modules;
-    let render_inputs = module_idxs
+    let render_modules = module_idxs
       .iter()
-      .filter_map(|module_idx| {
-        let module = modules[*module_idx].as_normal()?;
-        if lazy_proxy_target(module.stable_id.as_str()).is_some() {
-          return None;
-        }
-        let ecma_ast = self.index_ecma_ast()[*module_idx].as_ref()?;
-        Some(ModuleRenderInput { idx: *module_idx, ecma_ast: ecma_ast.clone_with_another_arena() })
+      .copied()
+      .filter(|module_idx| {
+        modules[*module_idx]
+          .as_normal()
+          .is_some_and(|module| lazy_proxy_target(module.stable_id.as_str()).is_none())
       })
+      .filter(|module_idx| self.has_render_input(*module_idx))
       .collect::<Vec<_>>();
-    render_inputs.into_par_iter().any(|render_input| {
-      let module_idx = render_input.idx;
-      let (code, _) = self.render_module_code(render_input, false);
+    // Clone each AST on the rayon thread that renders it.
+    render_modules.into_par_iter().any(|module_idx| {
+      let (code, _) = self.render_module_code(self.module_render_input(module_idx), false);
       before.get(&module_idx) != Some(&code)
     })
+  }
+
+  /// Whether `idx` is a normal module with an AST, so `module_render_input` can clone it.
+  fn has_render_input(&self, idx: ModuleIdx) -> bool {
+    self.module_table().modules[idx].is_normal() && self.index_ecma_ast()[idx].is_some()
+  }
+
+  /// The AST of `idx` cloned into a new arena, for one render. `has_render_input` must hold.
+  fn module_render_input(&self, idx: ModuleIdx) -> ModuleRenderInput {
+    let ecma_ast = self.index_ecma_ast()[idx].as_ref().expect("Normal module should have an AST");
+    ModuleRenderInput { idx, ecma_ast: ecma_ast.clone_with_another_arena() }
   }
 }
 
