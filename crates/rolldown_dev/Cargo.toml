@@ -29,6 +29,7 @@ rolldown = { workspace = true, features = ["experimental"] }
 rolldown_common = { workspace = true }
 rolldown_dev_common = { workspace = true }
 rolldown_error = { workspace = true }
+serde_json = { workspace = true }
 rolldown_fs_watcher = { workspace = true }
 rolldown_utils = { workspace = true }
 rustc-hash = { workspace = true }

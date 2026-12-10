@@ -388,7 +388,9 @@ impl DevEngine {
     client_id: String,
   ) -> BuildResult<HmrLazyChunkOutput> {
     self.create_error_if_closed()?;
+    let lock_requested = std::time::Instant::now();
     let mut bundler = self.bundler.lock().await;
+    let lock_acquired = std::time::Instant::now();
 
     // Snapshot the ship map `shipped[C]` and the top-level-evaluated map for this client so
     // the compile runs without the clients lock. `ArcStr` keys make the ship-map copy
@@ -441,6 +443,7 @@ impl DevEngine {
       (None, None)
     };
     drop(bundler);
+    lock_timing::record(&proxy_module_id, &client_id, lock_requested, lock_acquired, &result);
 
     // A compile that fails after its merge leaves the route in the graph, and a later visit
     // serves the route with no scan. So the assets and the watch list of this compile must
@@ -3126,5 +3129,62 @@ mod tests {
 
     engine.close().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+}
+
+/// Measurement only, not for landing: with `ROLLDOWN_DEV_LOCK_TIMING=<path>`, every
+/// `compile_lazy_entry` appends one JSON line to `<path>` with the time it waited for the
+/// bundler lock, the time it held it, the scan and render parts of that hold, and the entry
+/// and module count. Inert without the variable.
+mod lock_timing {
+  use std::{io::Write as _, sync::OnceLock, time::Instant};
+
+  use rolldown_common::HmrLazyChunkOutput;
+  use rolldown_error::BuildResult;
+
+  fn sink() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static SINK: OnceLock<Option<std::sync::Mutex<std::fs::File>>> = OnceLock::new();
+    SINK
+      .get_or_init(|| {
+        let path = std::env::var_os("ROLLDOWN_DEV_LOCK_TIMING")?;
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        Some(std::sync::Mutex::new(file))
+      })
+      .as_ref()
+  }
+
+  pub(super) fn record(
+    entry: &str,
+    client_id: &str,
+    requested: Instant,
+    acquired: Instant,
+    result: &BuildResult<HmrLazyChunkOutput>,
+  ) {
+    let Some(sink) = sink() else { return };
+    let released = Instant::now();
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    let (ok, modules, scan, render) = match result {
+      Ok(out) => (true, out.carried.len(), ms(out.scan_time), ms(out.render_time)),
+      Err(_) => (false, 0, 0.0, 0.0),
+    };
+    let line = serde_json::json!({
+      "op": "compileEntry",
+      "entry": entry,
+      "client": client_id,
+      "ok": ok,
+      "modules": modules,
+      // Unix time in ms when the compile asked for the lock, to line records up across workers.
+      "startMs": std::time::SystemTime::now()
+        .checked_sub(released - requested)
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0.0, ms),
+      "waitMs": ms(acquired - requested),
+      "holdMs": ms(released - acquired),
+      "scanMs": scan,
+      "renderMs": render,
+    });
+    if let Ok(mut file) = sink.lock() {
+      let _ = writeln!(file, "{line}");
+    }
   }
 }

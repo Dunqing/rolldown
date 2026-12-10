@@ -2753,6 +2753,7 @@ dependencies = [
  "rolldown_utils",
  "rolldown_workspace",
  "rustc-hash",
+ "serde_json",
  "sugar_path",
  "tokio",
  "tracing",

@@ -936,7 +936,15 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       "compile_lazy_entry: done"
     );
 
-    Ok(HmrLazyChunkOutput { code, filename, sourcemap_filename, sourcemap, carried })
+    Ok(HmrLazyChunkOutput {
+      code,
+      filename,
+      sourcemap_filename,
+      sourcemap,
+      carried,
+      scan_time: scan_time + side_effects_time,
+      render_time: walk_time + render_time + join_time,
+    })
   }
 
   async fn render_hmr_patch(

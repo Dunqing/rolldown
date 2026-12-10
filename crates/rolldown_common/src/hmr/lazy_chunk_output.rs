@@ -13,4 +13,8 @@ pub struct HmrLazyChunkOutput {
   /// pending-payload entry that the delivery-time ship-map write consumes
   /// (`DevEngine::notify_payload_delivered`).
   pub carried: Vec<(ArcStr, u32)>,
+  /// Measurement only (`ROLLDOWN_DEV_LOCK_TIMING`): time spent scanning (incl. side-effect
+  /// overrides) and rendering (walk, render, join) inside the compile.
+  pub scan_time: std::time::Duration,
+  pub render_time: std::time::Duration,
 }
