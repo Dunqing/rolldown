@@ -149,7 +149,7 @@ Absolute paths survive in exactly one place: the fetched template's `import($MOD
 
 ### Fetched State Tracking
 
-The `LazyCompilationPlugin` maintains two sets. Only `fetched_entries` is shared with the `DevEngine`, through the `LazyCompilationContext` that `plugin.context()` returns. The context also carries `runtime_entries` (target stable id → proxy id), which only the bundler uses: `Bundler::resolve_dynamic_import` adds the proxies it hands to a module runner, and `HmrStage::lazy_routes` (`LazyCompilationContext::runtime_entry_proxy`) lets the host's module runner entry pull scan those when they are missing from the graph.
+The `LazyCompilationPlugin` maintains two sets. Only `fetched_entries` is shared with the `DevEngine`, through the `LazyCompilationContext` that `plugin.context()` returns. The context also carries `runtime_entries` (target stable id → proxy id), which only the bundler uses: `Bundler::resolve_dynamic_import` adds the proxies it hands to a module runner, and `Bundler::add_module_runner_entry` the proxy of a file the host's entry pull names that the graph does not hold, and `HmrStage::lazy_routes` (`LazyCompilationContext::runtime_entry_proxy`) lets the host's module runner entry pull scan those when they are missing from the graph.
 
 - `lazy_entries` - All proxy module IDs created during resolution
 - `fetched_entries` - Proxy module IDs whose route a lazy pull scanned

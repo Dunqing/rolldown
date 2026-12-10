@@ -452,11 +452,31 @@ test(
   async ({ onTestFinished }) => {
     const files = {
       'a.test.js': `export default 1;`,
-      'outside.js': `export default 2;`,
+      // No entry imports these.
+      'outside.js': `import { value } from './outside-dep.js'; export default value;`,
+      'outside-dep.js': `export const value = 2;`,
     };
-    const { dir, engine } = await setup(files, ['a.test.js'], onTestFinished);
-    await expect(engine.renderModuleRunnerEntry(path.join(dir, 'outside.js'), '')).rejects.toThrow(
-      /is not in the module graph/,
+    const { dir, engine, ModuleRunner, transport, payloads, updates } = await setup(
+      files,
+      ['a.test.js'],
+      onTestFinished,
+    );
+    const runner = new ModuleRunner({ transport, root: dir });
+    expect((await runner.import(path.join(dir, 'outside.js'))).default).toBe(2);
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0]).toMatch(/registerFactory\("outside-dep\.js"/);
+    // A second runner pulls it as a module of the graph now.
+    const second = new ModuleRunner({ transport, root: dir });
+    expect((await second.import(path.join(dir, 'outside.js'))).default).toBe(2);
+    // It gets edits like any module of the graph.
+    fs.writeFileSync(path.join(dir, 'outside-dep.js'), `export const value = 3;`);
+    await vi.waitFor(() => expect(updates.some((u) => u.type === 'Changed')).toBe(true), {
+      timeout: 10_000,
+    });
+    const fresh = new ModuleRunner({ transport, root: dir });
+    expect((await fresh.import(path.join(dir, 'outside.js'))).default).toBe(3);
+    await expect(engine.renderModuleRunnerEntry(path.join(dir, 'missing.js'), '')).rejects.toThrow(
+      /is not in the module graph and cannot be added to it/,
     );
     const plain = await setup(files, ['a.test.js'], onTestFinished, { moduleRunner: false });
     await expect(

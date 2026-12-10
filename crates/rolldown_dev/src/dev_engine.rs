@@ -329,9 +329,10 @@ impl DevEngine {
   /// Answers the pull of a module runner (`experimental.devMode.moduleRunner`) that imports
   /// `file`, an absolute path, like `render_patch` with the module as a lazy root (`l`). Only the
   /// host calls this, in process: a client request never reaches it, so the security gate of
-  /// `render_patch` (a request names only module numbers the session gave out) still holds. The
-  /// module must be in the graph, as a lazy route (an `import()` of it) or as a module, or be
-  /// the target of a proxy that `resolve_dynamic_import` handed out.
+  /// `render_patch` (a request names only module numbers the session gave out) still holds. A
+  /// module the graph does not hold (as a module, a lazy route, or the target of a proxy that
+  /// `resolve_dynamic_import` handed out) is added, as an `import(file)` with no importer
+  /// (`Bundler::add_module_runner_entry`), so the host need not write an entry that imports it.
   ///
   /// A runner that does not know the epoch yet leaves out `s`. It then holds no module numbers,
   /// and the query is read as of this engine's epoch. Returns the epoch with the answer, and the
@@ -389,7 +390,7 @@ impl DevEngine {
       Err(reason) => return Ok((HmrPullResponse::Reload { reason }, epoch)),
     };
     if let Some(file) = entry {
-      let num = module_runner_entry_num(&bundler, file)?;
+      let num = module_runner_entry_num(&mut bundler, file).await?;
       have.lazy = rolldown_common::HmrNumSet::from_nums(have.lazy.iter().chain([num]));
     }
     // The graph holds an edit that no stamp records, so a payload could mix it with modules
@@ -645,23 +646,15 @@ pub struct ModuleRunnerEntryResponse {
   pub out_dir: String,
 }
 
-/// The session number of the module of `file`, a module runner's entry. The module must be in
-/// the graph, as a lazy route (its proxy) or as a module, or be the target of a proxy that
-/// `resolve_dynamic_import` handed out, so the host cannot make the engine load a file that
-/// neither the build nor a module's `import()` reached. See internal-docs/module-runner/design.md.
-fn module_runner_entry_num(bundler: &Bundler, file: &str) -> BuildResult<u32> {
+/// The session number of the module of `file`, a module runner's entry. A module the graph does
+/// not hold (as a module, a lazy route, or the target of a proxy that `resolve_dynamic_import`
+/// handed out) is added first (`Bundler::add_module_runner_entry`). Only the host's entry pull
+/// gets here. See internal-docs/module-runner/design.md.
+async fn module_runner_entry_num(bundler: &mut Bundler, file: &str) -> BuildResult<u32> {
   let stable_id =
     ArcStr::from(rolldown_utils::stabilize_id::stabilize_id(file, &bundler.options().cwd));
   if !bundler.is_module_runner_entry(file, &stable_id) {
-    return Err(
-      vec![
-        anyhow::anyhow!(
-          "`{file}` is not in the module graph. A module runner imports modules that an entry reaches, for example with `import()`."
-        )
-        .into(),
-      ]
-      .into(),
-    );
+    bundler.add_module_runner_entry(file, &stable_id).await?;
   }
   Ok(bundler.hmr_session().lock().assign_num(&stable_id))
 }

@@ -284,6 +284,78 @@ impl Bundler {
     })
   }
 
+  /// Lets a module runner pull `file`, an absolute path whose module the graph does not hold
+  /// (`DevEngine::render_module_runner_entry`), as a module that `import(file)` with no importer
+  /// would load: lazy compilation hands out the proxy of that `import()`, recorded like a proxy
+  /// that `resolve_dynamic_import` handed out, so the host's next entry pull scans it into the
+  /// graph. Only the host calls this, in process, so a client's pull still reaches only modules
+  /// of the graph (#9969). See internal-docs/module-runner/design.md.
+  #[expect(
+    clippy::needless_pass_by_ref_mut,
+    reason = "a future that holds `&Bundler` is not `Send`, and the dev engine spawns it"
+  )]
+  pub async fn add_module_runner_entry(&mut self, file: &str, stable_id: &str) -> BuildResult<()> {
+    let error =
+      |message: String| -> BuildResult<()> { Err(vec![anyhow::anyhow!(message).into()].into()) };
+    let not_in_graph = "is not in the module graph and cannot be added to it";
+    let plugin_driver = self.last_bundle_handle.as_ref().map(|ctx| &ctx.plugin_driver);
+    let Some(plugin_driver) = plugin_driver.filter(|_| self.cache.has_snapshot()) else {
+      return error(format!(
+        "`{file}` {not_in_graph}: no successful build is available, so there is no module graph."
+      ));
+    };
+    let Some(lazy_ctx) = &self.lazy_compilation_context else {
+      return error(format!("`{file}` {not_in_graph} without `experimental.devMode.lazy`."));
+    };
+    let options = &self.bundle_factory.options;
+    let resolved = match rolldown_plugin::__inner::resolve_id_check_external(
+      &self.bundle_factory.resolver,
+      plugin_driver,
+      file,
+      None,
+      false,
+      ImportKind::DynamicImport,
+      None,
+      Arc::default(),
+      false,
+      options,
+      &ImportAttributes::default(),
+      None,
+      &ImportAttributes::default(),
+      false,
+      None,
+    )
+    .await
+    {
+      Ok(Ok(resolved)) if !resolved.external.is_external() => resolved,
+      Ok(Ok(_)) => return error(format!("`{file}` {not_in_graph}: it resolves to an external.")),
+      Ok(Err(err)) => return error(format!("`{file}` {not_in_graph}: {err}")),
+      // Lazy compilation turns a failed resolution into a hook error.
+      Err(err) => return error(format!("`{file}` {not_in_graph}: {err:#}")),
+    };
+    let proxy_module_id = resolved.id.as_str();
+    // The runner runs the module registered under the stable id of `file`, so a plugin that
+    // resolves the path to another module would leave it waiting.
+    let target = rolldown_common::lazy_proxy_target(proxy_module_id)
+      .filter(|_| is_lazy_proxy(proxy_module_id))
+      .map(|target| rolldown_common::ModuleId::new(target).stabilize(&options.cwd).to_string());
+    match target {
+      Some(target) if target == stable_id => {
+        lazy_ctx.mark_as_runtime_entry(stable_id, proxy_module_id);
+        Ok(())
+      }
+      Some(target) => {
+        // For example a path through a symlink, which resolves to the real path.
+        error(format!(
+          "`{file}` {not_in_graph}: it resolves to another module, `{target}`; import that path instead."
+        ))
+      }
+      None => error(format!(
+        "`{file}` {not_in_graph}: it resolves to `{proxy_module_id}`, not to a lazy proxy."
+      )),
+    }
+  }
+
   /// Whether a module runner may pull `file` (`DevEngine::render_module_runner_entry`): the graph
   /// holds its module or its lazy proxy, or `resolve_dynamic_import` handed out its proxy.
   pub fn is_module_runner_entry(&self, file: &str, stable_id: &str) -> bool {
