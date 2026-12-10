@@ -75,18 +75,35 @@ export class ModuleRunner extends DevRuntime {
    */
   globalThisAsTopLevelThis;
   /**
-   * Externals loaded by `loadExternal`, by id. They live outside `moduleCache` so `reset()`
-   * keeps them, like Node keeps its own module cache.
+   * Externals loaded by `loadExternal`, by registry key (see `externalKey`). They live outside
+   * `moduleCache` so `reset()` keeps them, like Node keeps its own module cache.
    * @type {Map<string, any>}
    */
   externals = new Map();
   /**
-   * Externals that failed to load, by id, with their error. A runner may replace such a module
-   * (a mock of a module that does not exist); `initModule` throws the error if it runs as is.
+   * Externals that failed to load, by registry key, with their error. A runner may replace such
+   * a module (a mock of a module that does not exist); `initModule` throws the error if it runs
+   * as is.
    * @type {Map<string, unknown>}
    */
   externalErrors = new Map();
-  /** @type {Map<string, Promise<any>>} */
+  /**
+   * What each external's registry key was loaded as: the specifier, and the importer (a stable
+   * id) of the first load, which a runner can resolve the specifier from (to find its mocks).
+   * @type {Map<string, { id: string, importer: string | undefined }>}
+   */
+  externalSources = new Map();
+  /**
+   * The registry key of each external by the directory it was imported from, then by specifier.
+   * @type {Map<string, Map<string, string>>}
+   */
+  #externalKeys = new Map();
+  /**
+   * The registry keys of each specifier's copies.
+   * @type {Map<string, string[]>}
+   */
+  #externalCopies = new Map();
+  /** @type {Map<string, Promise<string>>} */
   #loadingExternals = new Map();
   /** @type {Map<string, object>} */
   #importMetas = new Map();
@@ -273,7 +290,7 @@ export class ModuleRunner extends DevRuntime {
   /**
    * Called before the modules of `ids` run for the first time (after their payload arrived,
    * and before an external that `import()` loads runs; `ids` then holds only that external's
-   * specifier), so a subclass can prepare replacements asynchronously, for example mocks whose
+   * registry key, see `externalKey`), so a subclass can prepare replacements asynchronously, for example mocks whose
    * factories are async. `initModule` itself is synchronous.
    * @param {string[]} _ids
    * @returns {void | Promise<void>}
@@ -461,43 +478,133 @@ export class ModuleRunner extends DevRuntime {
   }
 
   /**
-   * Load an external before the factories that read it run, and register it under its id.
-   * The first importer that loads an id decides what it resolves to: the registry holds one
-   * module per id.
+   * Load an external before the factories that read it run, and register it. Resolves to its
+   * registry key (see `externalKey`).
    * @param {string} id
    * @param {string} [importer] the stable id of the module that imports it
+   * @returns {Promise<string>}
    */
   async loadExternal(id, importer) {
-    if (this.externals.has(id) || this.externalErrors.has(id)) return;
-    await this.#load(id, importer);
+    const scope = this.#scopeOf(id, importer);
+    return this.#externalKeys.get(scope)?.get(id) ?? this.#load(id, importer, scope);
   }
 
   /**
-   * Loads an external, or waits for the load of it that is on the way. An earlier error stays
-   * in `externalErrors` until this load settles.
+   * The registry key of the external `id` that `importer` (a stable id) imports, once
+   * `loadExternal` loaded it from there. A bare specifier resolves from the importer's
+   * directory, as in Node, so two importers may get different copies of a package. Importers
+   * that get the same module (the same namespace from Node) share its key, which is `id` for the
+   * first copy loaded and `<id>\0<directory>` for each other copy. An absolute path or a builtin
+   * is its own key.
+   * @param {string} id
+   * @param {string} [importer]
+   * @returns {string}
+   */
+  externalKey(id, importer) {
+    return this.#externalKeys.get(this.#scopeOf(id, importer))?.get(id) ?? id;
+  }
+
+  /** @type {Map<string | undefined, string>} */
+  #scopes = new Map();
+
+  /**
+   * The directory a specifier resolves from in `importer`: Node resolves a bare or relative
+   * specifier, `#imports` included, from the importing file's directory.
    * @param {string} id
    * @param {string | undefined} importer
-   * @returns {Promise<void>}
    */
-  #load(id, importer) {
-    let loading = this.#loadingExternals.get(id);
+  #scopeOf(id, importer) {
+    if (nodePath.isAbsolute(id) || isBuiltin(id)) return '';
+    let scope = this.#scopes.get(importer);
+    if (scope === undefined) {
+      scope = nodePath.dirname(this.#resolveFrom(importer));
+      this.#scopes.set(importer, scope);
+    }
+    return scope;
+  }
+
+  /**
+   * Loads an external from `scope`, or waits for the load of it that is on the way, and resolves
+   * to its registry key. An earlier error stays in `externalErrors` until this load settles.
+   * The first directory that starts a load of a specifier gets the plain `id` for a copy it is
+   * the first to load, so which key a copy gets does not depend on which load settles first.
+   * @param {string} id
+   * @param {string | undefined} importer
+   * @param {string} scope
+   * @returns {Promise<string>}
+   */
+  #load(id, importer, scope) {
+    const loadingKey = `${scope}\0${id}`;
+    let loading = this.#loadingExternals.get(loadingKey);
     if (!loading) {
+      if (!this.#firstScopes.has(id)) this.#firstScopes.set(id, scope);
       loading = this.importNative(id, importer)
         .then(
-          (namespace) => {
-            this.externals.set(id, namespace);
-            this.externalErrors.delete(id);
-          },
+          (namespace) => this.#registerExternal(id, importer, scope, { namespace }),
           // Not fatal for the payload: a runner may replace the module (a mock of a module that
           // does not exist). `initModule` throws the error if the module itself is run.
-          (error) => {
-            this.externalErrors.set(id, error);
-          },
+          (error) => this.#registerExternal(id, importer, scope, { error }),
         )
-        .finally(() => this.#loadingExternals.delete(id));
-      this.#loadingExternals.set(id, loading);
+        .finally(() => this.#loadingExternals.delete(loadingKey));
+      this.#loadingExternals.set(loadingKey, loading);
     }
     return loading;
+  }
+
+  /**
+   * The directory that started the first load of each specifier.
+   * @type {Map<string, string>}
+   */
+  #firstScopes = new Map();
+
+  /**
+   * Gives a load of `id` from `scope` its registry key: the key of the copy Node handed out
+   * already (the same namespace); otherwise the key this scope had (a load that failed, tried
+   * again), or a new one. A failed load keeps a key of its own scope, so that a retry that
+   * succeeds in one directory gives its copy to no other directory. A failed key that a retry
+   * left for another copy's key is dropped, unless a module (a mock) is registered under it.
+   * @param {string} id
+   * @param {string | undefined} importer
+   * @param {string} scope
+   * @param {{ namespace: any } | { error: unknown }} result
+   * @returns {string}
+   */
+  #registerExternal(id, importer, scope, result) {
+    let copies = this.#externalCopies.get(id);
+    if (!copies) {
+      copies = [];
+      this.#externalCopies.set(id, copies);
+    }
+    let keys = this.#externalKeys.get(scope);
+    if (!keys) {
+      keys = new Map();
+      this.#externalKeys.set(scope, keys);
+    }
+    let key =
+      'namespace' in result
+        ? copies.find((copy) => this.externals.get(copy) === result.namespace)
+        : undefined;
+    const previous = keys.get(id);
+    key ??= previous;
+    if (previous !== undefined && previous !== key && !this.moduleCache.has(previous)) {
+      copies.splice(copies.indexOf(previous), 1);
+      this.externalErrors.delete(previous);
+      this.externalSources.delete(previous);
+    }
+    if (key === undefined) {
+      key =
+        this.#firstScopes.get(id) === scope && !copies.includes(id) ? id : `${id}\0${scope}`;
+      copies.push(key);
+      this.externalSources.set(key, { id, importer });
+    }
+    if ('namespace' in result) {
+      this.externals.set(key, result.namespace);
+      this.externalErrors.delete(key);
+    } else {
+      this.externalErrors.set(key, result.error);
+    }
+    keys.set(id, key);
+    return key;
   }
 
   /**
@@ -506,18 +613,18 @@ export class ModuleRunner extends DevRuntime {
    * @param {string} [importer] the stable id of the module that imports it
    */
   async importExternal(id, importer) {
+    const scope = this.#scopeOf(id, importer);
+    let key = this.#externalKeys.get(scope)?.get(id);
     // Like Node, which does not keep a failed load: a later `import()` tries again (the file may
     // exist now). A replacement (a mock) of the module stays.
-    if (!this.externals.has(id) && !this.moduleCache.has(id)) {
-      await this.#loadingExternals.get(id);
-      if (this.externalErrors.has(id)) await this.#load(id, importer);
+    if (key === undefined || (!this.externals.has(key) && !this.moduleCache.has(key))) {
+      key = await this.#load(id, importer, scope);
     }
-    await this.loadExternal(id, importer);
     // Like a lazy boundary: a runner may replace the external (a mock registered after the
     // importing module started, as `vi.mock` hoisting does).
-    if (!this.moduleCache.has(id)) await this.beforeRun([id]);
-    this.initModule(id);
-    return this.loadExports(id);
+    if (!this.moduleCache.has(key)) await this.beforeRun([key]);
+    this.initModule(key);
+    return this.loadExports(key);
   }
 
   /**

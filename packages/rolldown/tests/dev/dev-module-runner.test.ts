@@ -299,10 +299,10 @@ test(
       ],
     );
     const runner = new ModuleRunner({ transport, root: dir });
-    // From the importer's file: the root has no `dep`, `pkg` has.
+    // From the importer's file: the root has no `dep`, `pkg` has. The first load does not decide
+    // for the other importer.
     expect((await runner.import(path.join(dir, 'pkg/uses-dep.js'))).default).toBe('dep');
-    const fromRoot = new ModuleRunner({ transport, root: dir });
-    await expect(fromRoot.import(path.join(dir, 'root-dep.js'))).rejects.toThrow(
+    await expect(runner.import(path.join(dir, 'root-dep.js'))).rejects.toThrow(
       /Cannot find package 'dep'/,
     );
 
@@ -352,7 +352,102 @@ test(
 );
 
 test(
-  'the path entry serves only modules of the graph, and only to a module runner engine',
+  'two importers that resolve one bare specifier to different copies get their own copy',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const dep = (version: string) => ({
+      [`${version}/node_modules/dep/package.json`]: `{ "name": "dep", "type": "module", "exports": "./index.js" }`,
+      [`${version}/node_modules/dep/index.js`]: `export const version = '${version}';`,
+    });
+    const { dir, ModuleRunner, transport } = await setup(
+      {
+        // Two workspace packages with their own version of `dep`, as pnpm installs them.
+        ...dep('v1'),
+        ...dep('v2'),
+        'v1/uses.js': `import { version } from 'dep'; export { version }; export const later = () => import('dep');`,
+        'v1/nested/uses.js': `import { version } from 'dep'; export { version };`,
+        'v2/uses.js': `import { version } from 'dep'; export { version }; export const later = () => import('dep');`,
+        'v2/re-export.js': `export * from 'dep';`,
+        // Neither directory has `dep` yet.
+        'm1/load.js': `export const load = () => import('dep');`,
+        'm2/load.js': `export const load = () => import('dep');`,
+        'copies.test.js': `
+          import * as v1 from './v1/uses.js';
+          import * as v1Nested from './v1/nested/uses.js';
+          import * as v2 from './v2/uses.js';
+          import * as v2ReExport from './v2/re-export.js';
+          export { v1, v1Nested, v2, v2ReExport };
+          export { load as m1 } from './m1/load.js';
+          export { load as m2 } from './m2/load.js';
+        `,
+      },
+      ['copies.test.js'],
+      onTestFinished,
+      {},
+      [
+        {
+          name: 'external-dep',
+          resolveId: (id: string) => (id === 'dep' ? { id, external: true } : null),
+        },
+      ],
+    );
+    const entry = path.join(dir, 'copies.test.js');
+    const runner = new ModuleRunner({ transport, root: dir });
+    const out = await runner.import(entry);
+    expect(out.v1.version).toBe('v1');
+    expect(out.v1Nested.version).toBe('v1');
+    expect(out.v2.version).toBe('v2');
+    expect(out.v2ReExport.version).toBe('v2');
+    expect((await out.v1.later()).version).toBe('v1');
+    expect((await out.v2.later()).version).toBe('v2');
+
+    // One registry key per copy: importers that get the same module from Node share it.
+    const v1Key = runner.externalKey('dep', 'v1/uses.js');
+    const v2Key = runner.externalKey('dep', 'v2/uses.js');
+    expect(runner.externalKey('dep', 'v1/nested/uses.js')).toBe(v1Key);
+    expect(v2Key).not.toBe(v1Key);
+    expect(runner.externals.size).toBe(2);
+    expect(runner.externalSources.get(v2Key)?.id).toBe('dep');
+
+    // A failed load is its directory's own: once `dep` is installed in one directory, an
+    // `import()` there tries again and gets that copy, and the other directory still fails.
+    await expect(out.m1()).rejects.toThrow(/Cannot find package 'dep'/);
+    await expect(out.m2()).rejects.toThrow(/Cannot find package 'dep'/);
+    for (const [name, code] of Object.entries(dep('m1'))) {
+      fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      fs.writeFileSync(path.join(dir, name), code);
+    }
+    expect((await out.m1()).version).toBe('m1');
+    await expect(out.m2()).rejects.toThrow(/Cannot find package 'dep'/);
+
+    // reset() keeps every copy loaded.
+    runner.reset();
+    const again = await runner.import(entry);
+    expect([again.v1.version, again.v2.version]).toEqual(['v1', 'v2']);
+    expect(runner.externals.size).toBe(3);
+
+    // A runner replaces one copy and leaves the other (a mock of the file one importer resolves).
+    class ReplacingRunner extends ModuleRunner {
+      override initModule(id: string) {
+        const source = this.externalSources.get(id);
+        if (source?.importer?.startsWith('v2/') && !this.moduleCache.has(id)) {
+          this.registerModule(id, { exports: { version: 'mocked' } });
+        }
+        return super.initModule(id);
+      }
+    }
+    const mocked = await new ReplacingRunner({ transport, root: dir }).import(entry);
+    expect([mocked.v1.version, mocked.v1Nested.version, mocked.v2.version]).toEqual([
+      'v1',
+      'v1',
+      'mocked',
+    ]);
+    expect((await mocked.v2.later()).version).toBe('mocked');
+  },
+);
+
+test(
+  'the path entry adds a module the graph does not hold, and only on a module runner engine',
   { timeout: TEST_TIMEOUT },
   async ({ onTestFinished }) => {
     const files = {
