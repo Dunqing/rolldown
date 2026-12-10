@@ -983,8 +983,14 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
     }
 
     // Rewrite `require(...)` to `(require_xxx(), __rolldown_runtime__.loadExports())` or keep it as is for external module importee.
-    let ast::Expression::CallExpression(call_expr) = it else {
-      return;
+    let call_expr = match it {
+      ast::Expression::CallExpression(call_expr) => call_expr,
+      // `require?.(...)`: the scanner records it as a `require` call too.
+      ast::Expression::ChainExpression(chain) => match &mut chain.expression {
+        ast::ChainElement::CallExpression(call_expr) => call_expr,
+        _ => return,
+      },
+      _ => return,
     };
 
     if !call_expr

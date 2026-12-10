@@ -274,8 +274,9 @@ test(
           export const read = () => __dirname;
           export const sep = () => require('node:path').sep;
           export { cjs };
+          export const topLevelThis = this;
         `,
-        'cjs.cjs': `module.exports = { file: __filename, dir: __dirname, sep: require('node:path').sep, optional: require?.('node:path').sep };`,
+        'cjs.cjs': `module.exports = { file: __filename, dir: __dirname, sep: require('node:path').sep, optional: require?.('node:path').sep, bundled: require?.('virtual-bundled'), isExports: this === exports };`,
         // b -> a -> b: a reads b's binding before b's body declared it.
         'cycle.test.js': `import './b.js'; import { seen } from './a.js'; export default seen;`,
         'a.js': `import { bConst } from './b.js'; export const seen = [bConst];`,
@@ -288,6 +289,12 @@ test(
         {
           name: 'external-dep',
           resolveId: (id: string) => (id === 'dep' ? { id, external: true } : null),
+        },
+        {
+          // Only the bundler can load it: Node would not find it.
+          name: 'virtual-bundled',
+          resolveId: (id: string) => (id === 'virtual-bundled' ? '\0virtual-bundled' : null),
+          load: (id: string) => (id === '\0virtual-bundled' ? `module.exports = 'bundled';` : null),
         },
       ],
     );
@@ -307,7 +314,12 @@ test(
       dir,
       sep: path.sep,
       optional: path.sep,
+      // `require?.()` of a bundled module goes to the registry, as `require()` does.
+      bundled: 'bundled',
+      isExports: true,
     });
+    // Top-level `this` of an ES module is `undefined`, unless the runner makes it `globalThis`.
+    expect(globals.topLevelThis).toBeUndefined();
     expect(globals.esm).toEqual(['undefined', 'undefined', 'undefined']);
     expect(globals.read).toThrow(new ReferenceError('__dirname is not defined'));
     const withGlobals = new ModuleRunner({ transport, root: dir, commonJsGlobalsInEsm: true });
@@ -316,6 +328,14 @@ test(
     expect(esm.esmFile).toBe(path.join(dir, 'globals.test.js'));
     expect(esm.read()).toBe(dir);
     expect(esm.sep()).toBe(path.sep);
+    const withGlobalThis = new ModuleRunner({
+      transport,
+      root: dir,
+      globalThisAsTopLevelThis: true,
+    });
+    const withThis = await withGlobalThis.import(path.join(dir, 'globals.test.js'));
+    expect(withThis.topLevelThis).toBe(globalThis);
+    expect(withThis.cjs.isExports).toBe(true);
 
     // Reading an export before its declaration ran throws, as in Node, unless the runner reads it
     // as `undefined`, as Vite's SSR transform does.
@@ -611,5 +631,73 @@ test(
     expect((await first).message).toBe('first run');
     // The first run's rejection, which settles while the second run waits, is not the second's.
     expect((await second).default).toBe(2);
+  },
+);
+
+test(
+  'an import waits for a dependency whose top-level await an earlier import started',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const { dir, ModuleRunner, transport } = await setup(
+      {
+        // The first run of x imports y, which imports x: y must not wait for x then.
+        'x.test.js': `
+          const barrier = globalThis.__tlaBarrier;
+          if (!barrier) {
+            // A callback that the first run leaves behind, called during the second run.
+            const later = new Promise((resolve) => (globalThis.__tlaLater = resolve));
+            later
+              .then(() => import('./y.test.js'))
+              .then((y) => y.seen, (error) => error)
+              .then((seen) => (globalThis.__tlaLateSeen = seen));
+            await import('./y.test.js');
+          }
+          else {
+            barrier.entered();
+            await barrier.promise;
+          }
+          export const value = 'ready';
+        `,
+        'y.test.js': `import * as x from './x.test.js'; export const seen = x.value;`,
+      },
+      ['x.test.js', 'y.test.js'],
+      onTestFinished,
+    );
+    const runner = new ModuleRunner({
+      transport,
+      root: dir,
+      uninitializedExportsAsUndefined: true,
+    });
+    const x = path.join(dir, 'x.test.js');
+    const y = path.join(dir, 'y.test.js');
+    await runner.import(x);
+    expect((await runner.import(y)).seen).toBeUndefined();
+
+    runner.reset();
+    // Not `Promise.withResolvers`: Node 20 has none.
+    let release!: () => void;
+    let enter!: () => void;
+    const barrier = new Promise<void>((resolve) => (release = resolve));
+    const entered = new Promise<void>((resolve) => (enter = resolve));
+    (globalThis as any).__tlaBarrier = { promise: barrier, entered: enter };
+    onTestFinished(() => {
+      delete (globalThis as any).__tlaBarrier;
+      delete (globalThis as any).__tlaLater;
+      delete (globalThis as any).__tlaLateSeen;
+    });
+    const xDone = runner.import(x);
+    await entered;
+    // It runs in the first run's store, but that run settled: it waits for the second.
+    (globalThis as any).__tlaLater();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect('__tlaLateSeen' in globalThis).toBe(false);
+    let ySeen: unknown = 'pending';
+    const yDone = runner.import(y).then((mod) => (ySeen = mod.seen));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(ySeen).toBe('pending');
+    release();
+    await Promise.all([xDone, yDone]);
+    expect(ySeen).toBe('ready');
+    await vi.waitFor(() => expect((globalThis as any).__tlaLateSeen).toBe('ready'));
   },
 );

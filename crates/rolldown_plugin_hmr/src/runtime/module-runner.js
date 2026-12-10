@@ -10,6 +10,7 @@
 // run through `initModule`, so a subclass can replace any module, bundled or external, by
 // overriding `initModule` / `loadExports` (that is how a test runner adds mocks), and `reset()`
 // makes every bundled module run again on its next import.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire, isBuiltin } from 'node:module';
 import nodePath from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -32,6 +33,7 @@ import { DevRuntime } from './runtime-extra-dev-common.js';
  *   outDir?: string,
  *   uninitializedExportsAsUndefined?: boolean,
  *   commonJsGlobalsInEsm?: boolean,
+ *   globalThisAsTopLevelThis?: boolean,
  * }} ModuleRunnerOptions
  */
 
@@ -66,6 +68,12 @@ export class ModuleRunner extends DevRuntime {
    * @type {boolean}
    */
   commonJsGlobalsInEsm;
+  /**
+   * Whether top-level `this` of an ES module is `globalThis`, as in Vitest's classic runner.
+   * Off by default: as in Node, it is `undefined`. A CommonJS module's is its `exports` either way.
+   * @type {boolean}
+   */
+  globalThisAsTopLevelThis;
   /**
    * Externals loaded by `loadExternal`, by id. They live outside `moduleCache` so `reset()`
    * keeps them, like Node keeps its own module cache.
@@ -106,6 +114,7 @@ export class ModuleRunner extends DevRuntime {
     this.outDir = options.outDir;
     this.uninitializedExportsAsUndefined = options.uninitializedExportsAsUndefined ?? false;
     this.commonJsGlobalsInEsm = options.commonJsGlobalsInEsm ?? false;
+    this.globalThisAsTopLevelThis = options.globalThisAsTopLevelThis ?? false;
     this.hooks = {
       createModuleHotContext: () => undefined,
       onModuleCacheRemoval: () => {},
@@ -180,7 +189,64 @@ export class ModuleRunner extends DevRuntime {
       }
       await this.beforeRun(this.modulesToRun(id));
     }
+    await this.#waitForPendingBodies(id);
     return super.requestLazy(id, isNodeMode);
+  }
+
+  /**
+   * @param {string} id
+   * @returns {Promise<any>}
+   * @override
+   */
+  loadDynamic(id) {
+    if (this.evaluating.size === 0) return super.loadDynamic(id);
+    return this.#waitForPendingBodies(id).then(() => super.loadDynamic(id));
+  }
+
+  /**
+   * The async module bodies that the current code runs in, innermost first: a module that
+   * `import()`s another module that imports it does not wait for itself. `done` is the run's
+   * promise in `evaluating`, once the factory returned it: a callback that a body left behind
+   * keeps the body's store after the run settled or `reset()` evicted it, and must wait then.
+   * @typedef {{ id: string, parent: RunningBody | undefined, done?: Promise<unknown> }} RunningBody
+   * @type {AsyncLocalStorage<RunningBody>}
+   */
+  #runningBodies = new AsyncLocalStorage();
+
+  /**
+   * Waits for the modules in the static closure of `id` (`id` included) whose top-level await is
+   * still pending, as a native `import()` waits for an async module graph: a dependency that an
+   * earlier import started is not used half-initialized. A module whose pending run the current
+   * code runs in is not waited for (nor what it imports), or an `import()` from its own top-level
+   * await would never settle. That includes callbacks the body left behind while the run is
+   * pending. Only the bodies that started before this import: an async dependency that this
+   * import runs for the first time is still not waited for.
+   * See internal-docs/module-runner/design.md.
+   * @param {string} id
+   */
+  async #waitForPendingBodies(id) {
+    if (this.evaluating.size === 0) return;
+    const running = new Set();
+    for (let body = this.#runningBodies.getStore(); body; body = body.parent) {
+      // Still in the factory's synchronous part, or its run is the pending one.
+      if (!body.done || this.evaluating.get(body.id) === body.done) running.add(body.id);
+    }
+    const pending = [];
+    const seen = new Set([id]);
+    const queue = [id];
+    for (const current of queue) {
+      if (running.has(current)) continue;
+      const evaluating = this.evaluating.get(current);
+      // Its error is thrown where the module is used.
+      if (evaluating) pending.push(evaluating.catch(() => {}));
+      for (const dep of this.staticImports.get(current)?.edges ?? []) {
+        if (!seen.has(dep)) {
+          seen.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+    await Promise.all(pending);
   }
 
   /**
@@ -636,8 +702,19 @@ export class ModuleRunner extends DevRuntime {
     // As `DevRuntime#initModule`: the payload stays in use while a module it ran is cached.
     this.setPayloadOf(this.modulePayloads, id, this.factoryPayloads.get(id));
     let result;
+    /** @type {RunningBody | undefined} */
+    let body;
     try {
-      result = /** @type {unknown} */ (factory(id));
+      // The module body is the factory's body, so the factory's `this` is the top-level `this`.
+      const thisValue = this.globalThisAsTopLevelThis ? globalThis : undefined;
+      if (Object.prototype.toString.call(factory) === '[object AsyncFunction]') {
+        body = { id, parent: this.#runningBodies.getStore() };
+        result = /** @type {unknown} */ (
+          this.#runningBodies.run(body, () => factory.call(thisValue, id))
+        );
+      } else {
+        result = /** @type {unknown} */ (factory.call(thisValue, id));
+      }
     } catch (error) {
       this.moduleErrors.set(id, error);
       if (typeof error === 'object' && error !== null) this.#bodyErrors.add(error);
@@ -656,6 +733,7 @@ export class ModuleRunner extends DevRuntime {
           if (this.evaluating.get(id) === done) this.evaluating.delete(id);
         });
       this.evaluating.set(id, done);
+      if (body) body.done = done;
     }
     return this.loadExports(id);
   }
