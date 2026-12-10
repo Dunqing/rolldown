@@ -118,6 +118,7 @@ pub struct HmrRenderCache {
   clock: u64,
   payloads: VecDeque<(PayloadKey, Arc<FinishedPayload>)>,
   payload_bytes: usize,
+  evicted: u64,
   #[cfg(feature = "testing")]
   hits: RenderCacheHits,
 }
@@ -228,6 +229,11 @@ impl HmrRenderCache {
     }
   }
 
+  /// Entries, estimated bytes, and factories evicted so far (for `RD_LOG=hmr=debug`).
+  pub fn stats(&self) -> (usize, usize, u64) {
+    (self.entries.len(), self.bytes, self.evicted)
+  }
+
   #[cfg(feature = "testing")]
   pub fn hits(&self) -> RenderCacheHits {
     self.hits
@@ -253,6 +259,7 @@ impl HmrRenderCache {
       if self.bytes <= target {
         break;
       }
+      self.evicted += 1;
       self.remove_entry(&id);
     }
   }

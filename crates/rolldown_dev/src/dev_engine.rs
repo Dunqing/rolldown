@@ -377,7 +377,13 @@ impl DevEngine {
   ) -> BuildResult<(HmrPullResponse<HmrPatch>, u32)> {
     self.create_error_if_closed()?;
     self.dev_context.pull_requests.fetch_add(1, Ordering::Relaxed);
+    let wait_start = std::time::Instant::now();
     let mut bundler = self.bundler.lock().await;
+    let lock_timer = LockTimer {
+      kind: if entry.is_some() { "entry" } else { "patch" },
+      wait_us: wait_start.elapsed().as_micros() as u64,
+      acquired: std::time::Instant::now(),
+    };
     let epoch = bundler.hmr_session().lock().epoch();
     let with_epoch;
     let query = if entry.is_some() && !query.split('&').any(|pair| pair.starts_with("s=")) {
@@ -427,6 +433,7 @@ impl DevEngine {
     let recover_lost_update = bundler.has_lost_hmr_update();
     let watch_files = Arc::clone(bundler.watch_files());
     drop(bundler);
+    drop(lock_timer);
 
     // The assets reach the consumer also when `on_log` throws on a warning from
     // `add_additional_files`, which has already marked those assets as emitted.
@@ -5701,5 +5708,24 @@ __rolldown_payload__.catchUp([{gen:2,changedIds:["utils.js"],staleIds:["utils.js
     failed.expect_err("lazy.js is broken");
     assert!(!fetched);
     assert!(!state.last_build_errored, "the full build loads the stub");
+  }
+}
+
+/// Measurement only: logs how long a pull waited for and held the bundler (`RD_LOG=dev_lock=debug`).
+struct LockTimer {
+  kind: &'static str,
+  wait_us: u64,
+  acquired: std::time::Instant,
+}
+
+impl Drop for LockTimer {
+  fn drop(&mut self) {
+    tracing::debug!(
+      target: "dev_lock",
+      kind = self.kind,
+      wait_us = self.wait_us,
+      hold_us = self.acquired.elapsed().as_micros() as u64,
+      "lock"
+    );
   }
 }

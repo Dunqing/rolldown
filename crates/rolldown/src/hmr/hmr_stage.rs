@@ -659,7 +659,14 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
         })
         .collect::<Vec<_>>();
       if !to_scan.is_empty() {
-        self.scan_lazy_routes(to_scan, lazy_ctx, merged).await?;
+        let scan_start = Instant::now();
+        let scan_result = self.scan_lazy_routes(to_scan, lazy_ctx, merged).await;
+        tracing::debug!(
+          target: "hmr_render_cache",
+          scan_us = scan_start.elapsed().as_micros() as u64,
+          "scan"
+        );
+        scan_result?;
         scanned = true;
       }
     }
@@ -985,9 +992,13 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       })
     };
     let cached_payload = self.input.render_cache.get_payload(&payload_key);
+    let stats_start = Instant::now();
+    let payload_hit = cached_payload.is_some();
     // Debug builds render the payload again and compare it below.
     #[cfg(not(debug_assertions))]
     if let Some(payload) = cached_payload {
+      let (entries, bytes, evicted) = self.input.render_cache.stats();
+      tracing::debug!(target: "hmr_render_cache", modules = plans.len(), payload_hit, entries, bytes, evicted, "render_payload");
       let code = with_nonce(&payload.code).unwrap_or_else(|| payload.code.clone());
       return Ok((code, payload.sourcemap.clone()));
     }
@@ -1031,6 +1042,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       );
     }
 
+    let fresh_count = fresh.len();
     let mut fresh = fresh.into_iter();
     let factories = plans
       .iter()
@@ -1074,6 +1086,18 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       return Ok((with_nonce(&code).unwrap_or(code), sourcemap));
     }
     self.input.render_cache.insert_payload(payload_key, &code, sourcemap.as_deref());
+    let (entries, bytes, evicted) = self.input.render_cache.stats();
+    tracing::debug!(
+      target: "hmr_render_cache",
+      modules = plans.len(),
+      payload_hit,
+      misses = fresh_count,
+      render_us = stats_start.elapsed().as_micros() as u64,
+      entries,
+      bytes,
+      evicted,
+      "render_payload"
+    );
     Ok((with_nonce(&code).unwrap_or(code), sourcemap))
   }
 
