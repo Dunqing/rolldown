@@ -834,6 +834,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     };
 
     let phase_start = Instant::now();
+    let _ = crate::hmr::render_profile::take();
     // The proxy is only the walk root: it never runs in the client, so the payload does not
     // carry it.
     let mut modules_to_be_updated = FxIndexSet::default();
@@ -852,6 +853,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     modules_to_be_updated
       .sort_by_cached_key(|module_idx| self.module_table().modules[*module_idx].id());
     let walk_time = phase_start.elapsed();
+    crate::hmr::render_profile::add(crate::hmr::render_profile::WALK, phase_start);
 
     let phase_start = Instant::now();
     let rendered = modules_to_be_updated
@@ -859,7 +861,10 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       .map(|&idx| {
         let stamp =
           stamp_table.render_time_stamp(self.module_table().modules[idx].stable_id().as_str());
-        (idx, stamp, self.module_render_input(idx))
+        let t = Instant::now();
+        let input = self.module_render_input(idx);
+        crate::hmr::render_profile::add(crate::hmr::render_profile::CLONE, t);
+        (idx, stamp, input)
       })
       .collect::<Vec<_>>()
       .into_par_iter()
@@ -869,12 +874,14 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       })
       .collect::<Vec<_>>();
     let render_time = phase_start.elapsed();
+    crate::hmr::render_profile::add(crate::hmr::render_profile::RENDER_WALL, phase_start);
 
     // Registrations only — deliberately no execute-entry tail; `requestLazy` runs the module.
     // Executing here would run it inside the proxy's async wrapper, turning a throw from its
     // body into a floating rejection instead of one that reaches the importer.
     let phase_start = Instant::now();
     let mut source_joiner = SourceJoiner::default();
+    let rows_start = Instant::now();
     // Rows first, so the client graph is in place before any factory registers.
     if let Some(prelude) = crate::hmr::module_graph_delta::render_register_graph_source(
       self.module_table(),
@@ -884,6 +891,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     ) {
       source_joiner.append_source(prelude);
     }
+    crate::hmr::render_profile::add(crate::hmr::render_profile::GRAPH_ROWS, rows_start);
     let mut carried = Vec::with_capacity(rendered.len());
     for (idx, stamp, code, map) in rendered {
       let Module::Normal(module) = &self.module_table().modules[idx] else {
@@ -898,13 +906,16 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       }
       source_joiner.append_source("//#endregion");
     }
+    let t = Instant::now();
     let (mut code, mut map) = source_joiner.join();
+    crate::hmr::render_profile::add(crate::hmr::render_profile::JOIN, t);
 
     let lazy_patch_id = self.next_hmr_patch_id.fetch_add(1, Ordering::Relaxed);
     let filename = format!("lazy_compile_{lazy_patch_id}.js");
 
     let file_dir = self.options.cwd.as_path().join(&self.options.out_dir);
 
+    let t = Instant::now();
     let sourcemap_asset = if let Some(map) = map.as_mut() {
       process_code_and_sourcemap(
         &self.options,
@@ -923,6 +934,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
 
     let sourcemap_filename = sourcemap_asset.as_ref().map(|asset| asset.filename.to_string());
     let sourcemap = sourcemap_asset.map(|asset| asset.source.try_into_string()).transpose()?;
+    crate::hmr::render_profile::add(crate::hmr::render_profile::PROCESS_MAP, t);
 
     tracing::debug!(
       target: "hmr",
@@ -1105,7 +1117,10 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       // Re-running semantic re-stamps every NodeId. The NodeId-keyed side-table lookups
       // below still hit only because the clone is unmutated at this point: identical tree
       // shape re-derives exactly the scan-time ids (see internal-docs/ast-mutation/implementation.md).
+      let t = Instant::now();
       let scoping = EcmaAst::make_semantic(fields.program).into_scoping();
+      crate::hmr::render_profile::add(crate::hmr::render_profile::SEMANTIC, t);
+      let t = Instant::now();
 
       let mut finalizer = HmrAstFinalizer {
         modules,
@@ -1138,7 +1153,9 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       };
 
       traverse_mut(&mut finalizer, fields.allocator, fields.program, scoping, ());
+      crate::hmr::render_profile::add(crate::hmr::render_profile::FINALIZE, t);
     });
+    let t = Instant::now();
 
     let codegen = EcmaCompiler::print_with(
       &ast,
@@ -1166,6 +1183,8 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
     // Hand the codegen map to the collapse as is. `into_owned` here would
     // copy sourcesContent/names that the collapse immediately copies again
     // (or drops). The returned map is owned.
+    crate::hmr::render_profile::add(crate::hmr::render_profile::CODEGEN, t);
+    let t = Instant::now();
     let code = codegen.code;
     // Guarded, because a chain collapses to a map even when the codegen step
     // contributed none — which would hand back a sourcemap for a render that asked
@@ -1180,6 +1199,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
         )
       })
       .flatten();
+    crate::hmr::render_profile::add(crate::hmr::render_profile::COLLAPSE, t);
 
     (code, map)
   }

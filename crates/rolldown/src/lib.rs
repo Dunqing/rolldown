@@ -46,5 +46,6 @@ pub use rolldown_resolver::ResolveOptions;
 
 pub use rolldown_plugin as plugin;
 
+pub use crate::hmr::render_profile;
 #[cfg(feature = "testing")]
 pub use crate::utils::determine_minify_internal_exports_default;

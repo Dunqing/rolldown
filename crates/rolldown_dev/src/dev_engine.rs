@@ -3167,7 +3167,8 @@ mod lock_timing {
       Ok(out) => (true, out.carried.len(), ms(out.scan_time), ms(out.render_time)),
       Err(_) => (false, 0, 0.0, 0.0),
     };
-    let line = serde_json::json!({
+    let parts = rolldown::render_profile::take();
+    let mut line = serde_json::json!({
       "op": "compileEntry",
       "entry": entry,
       "client": client_id,
@@ -3183,6 +3184,14 @@ mod lock_timing {
       "scanMs": scan,
       "renderMs": render,
     });
+    if ok {
+      line["render"] =
+        parts.into_iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect();
+      if let Ok(out) = result {
+        line["codeBytes"] = out.code.len().into();
+        line["mapBytes"] = out.sourcemap.as_ref().map_or(0, String::len).into();
+      }
+    }
     if let Ok(mut file) = sink.lock() {
       let _ = writeln!(file, "{line}");
     }
