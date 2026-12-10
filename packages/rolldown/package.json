@@ -55,6 +55,7 @@
       "types": "./dist/experimental-runtime.d.ts",
       "default": "./dist/experimental-runtime.mjs"
     },
+    "./experimental/module-runner": "./dist/experimental-module-runner.mjs",
     "./filter": {
       "dev": "./src/filter-index.ts",
       "default": "./dist/filter-index.mjs"
@@ -89,6 +90,7 @@
         "types": "./dist/experimental-runtime.d.ts",
         "default": "./dist/experimental-runtime.mjs"
       },
+      "./experimental/module-runner": "./dist/experimental-module-runner.mjs",
       "./filter": "./dist/filter-index.mjs",
       "./getLogFilter": "./dist/get-log-filter.mjs",
       "./parseAst": "./dist/parse-ast-index.mjs",

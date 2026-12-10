@@ -4,6 +4,7 @@ import {
   type BindingDevOptions,
   type BindingHmrUpdate,
   type BindingModuleInfo,
+  type BindingModuleRunnerEntryResponse,
   type BindingPatchResponse,
   BindingRebuildStrategy,
   type BindingResult,
@@ -206,6 +207,23 @@ export class DevEngine {
    */
   async renderPatch(query: string): Promise<BindingPatchResponse> {
     return unwrapBindingResult(await this.#inner.renderPatch(query));
+  }
+
+  /**
+   * Answer the pull of a module runner (`experimental.devMode.moduleRunner`)
+   * that imports `file`, an absolute path: like `renderPatch`, with the file's
+   * module as a lazy root. For the host process only: never pass a path from a
+   * client request. The file must be in the module graph, as the target of an
+   * `import()` or as a module. `query` is the runner's have-set; a runner that
+   * does not know the engine's epoch yet leaves out `s`, and the answer gives
+   * it. See `rolldown/experimental/module-runner`.
+   * @experimental
+   */
+  async renderModuleRunnerEntry(
+    file: string,
+    query: string,
+  ): Promise<BindingModuleRunnerEntryResponse> {
+    return unwrapBindingResult(await this.#inner.renderModuleRunnerEntry(file, query));
   }
 
   async close(): Promise<void> {

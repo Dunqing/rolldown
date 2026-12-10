@@ -1096,6 +1096,12 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
         re_export_all_dependencies: FxIndexSet::default(),
         generated_static_import_stmts_from_external: FxIndexMap::default(),
         named_exports: FxHashMap::default(),
+        module_runner: self
+          .options
+          .experimental
+          .dev_mode
+          .as_ref()
+          .is_some_and(|d| d.module_runner == Some(true)),
       };
 
       traverse_mut(&mut finalizer, fields.allocator, fields.program, scoping, ());

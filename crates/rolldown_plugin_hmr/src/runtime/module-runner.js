@@ -1,0 +1,300 @@
+// @ts-check
+// A module runner for server runtimes (Node.js) on top of the dev runtime registry.
+// See internal-docs/module-runner/design.md.
+//
+// The server side is a `DevEngine` built with `experimental.devMode: { lazy: true, moduleRunner: true }`.
+// The runner pulls like a page does (internal-docs/hmr/design.md): each request carries what the
+// runner holds, and the engine answers with the modules it lacks, each as a `registerFactory`
+// registration. `import(file)` of a module the runner has no number for goes to the host-only
+// `renderModuleRunnerEntry(file, query)`; every other pull goes to `renderPatch(query)`. Modules
+// run through `initModule`, so a subclass can replace any module, bundled or external, by
+// overriding `initModule` / `loadExports` (that is how a test runner adds mocks), and `reset()`
+// makes every bundled module run again on its next import.
+import { createRequire } from 'node:module';
+import nodePath from 'node:path';
+import { pathToFileURL } from 'node:url';
+import vm from 'node:vm';
+import { DevRuntime } from './runtime-extra-dev-common.js';
+
+/**
+ * @typedef {{ type: 'Patch', code: string, sourcemap?: string | null } | { type: 'Reload', reason: string }} ModuleRunnerPatchResponse
+ * @typedef {{
+ *   renderPatch(query: string): Promise<ModuleRunnerPatchResponse>,
+ *   renderModuleRunnerEntry(file: string, query: string): Promise<ModuleRunnerPatchResponse & { epoch?: number }>,
+ * }} ModuleRunnerTransport
+ * @typedef {{
+ *   transport: ModuleRunnerTransport,
+ *   root?: string,
+ * }} ModuleRunnerOptions
+ */
+
+/** The key of the query that `importPatch` reads the entry file from. The engine never sees it. */
+const ENTRY_KEY = 'rolldown-module-runner-entry';
+
+export class ModuleRunner extends DevRuntime {
+  /**
+   * Where the runner's pulls go. A `DevEngine` of `rolldown/experimental` is one.
+   * @type {ModuleRunnerTransport}
+   */
+  transport;
+  /** The `cwd` of the bundler: stable ids are relative to it. */
+  root;
+  /**
+   * Externals loaded by `loadExternal`, by id. They live outside `moduleCache` so `reset()`
+   * keeps them, like Node keeps its own module cache.
+   * @type {Map<string, any>}
+   */
+  externals = new Map();
+  /** @type {Map<string, Promise<any>>} */
+  #loadingExternals = new Map();
+  /** @type {Map<string, object>} */
+  #importMetas = new Map();
+  /** @type {((id: string) => Promise<any>) | undefined} */
+  #importFromRoot;
+  /**
+   * The files of the entries that `import()` pulls before the runner has their number, by
+   * stable id.
+   * @type {Map<string, string>}
+   */
+  #entryFiles = new Map();
+  /** @type {Map<string, Promise<unknown>>} */
+  #entryPulls = new Map();
+
+  /**
+   * @param {ModuleRunnerOptions} options
+   */
+  constructor(options) {
+    super();
+    this.transport = options.transport;
+    this.root = options.root ?? process.cwd();
+    this.hooks = { createModuleHotContext: () => undefined, onModuleCacheRemoval: () => {} };
+    // The runner runs no build output, so it learns the generation from its first payload.
+    this.knownGen = -1;
+    // The query goes to the engine in process, so it has no URL length limit.
+    this.maxQueryLength = Infinity;
+  }
+
+  /**
+   * Import a module by its absolute path. One round trip for the module and its whole static
+   * graph, minus the modules this runner holds already.
+   * @param {string} file
+   * @returns {Promise<any>}
+   */
+  async import(file) {
+    const id = this.toStableId(file);
+    if (!this.nums.has(id) && !this.moduleCache.has(id)) await this.#pullEntry(id, file);
+    const exports = await this.requestLazy(id);
+    // A module with top-level await has an async factory: wait for its body.
+    await this.evaluating.get(id);
+    return exports;
+  }
+
+  /**
+   * The first pull of a module that the runner has no number for: its payload numbers it.
+   * @param {string} id
+   * @param {string} file
+   */
+  #pullEntry(id, file) {
+    let pull = this.#entryPulls.get(id);
+    if (!pull) {
+      this.throwIfReloadNeeded();
+      this.#entryFiles.set(id, file);
+      pull = this.pullPatch(new Set(), new Set([id])).finally(() => {
+        this.#entryFiles.delete(id);
+        this.#entryPulls.delete(id);
+      });
+      this.#entryPulls.set(id, pull);
+    }
+    return pull;
+  }
+
+  /**
+   * @param {string} file
+   */
+  toStableId(file) {
+    const relative = nodePath.relative(this.root, file);
+    return relative.split(nodePath.sep).join('/');
+  }
+
+  /**
+   * Like `DevRuntime#encodeHave`, but `s` is left out while the runner does not know the epoch:
+   * it then holds no module numbers, and the engine reads the query as of its own epoch.
+   * @param {Set<string>} updateIds
+   * @param {Set<string>} [lazyIds]
+   * @param {number} [nonce]
+   * @override
+   */
+  encodeHave(updateIds, lazyIds = new Set(), nonce) {
+    const entries = [...lazyIds].filter((id) => !this.nums.has(id));
+    const known = entries.length > 0 ? new Set([...lazyIds].filter((id) => this.nums.has(id))) : lazyIds;
+    let query = super.encodeHave(updateIds, known, nonce);
+    if (this.epoch === undefined) query = query.replace(/^s=\d+&/, '');
+    // One entry per pull: `#pullEntry` pulls it alone.
+    const file = entries.length > 0 ? this.#entryFiles.get(entries[0]) : undefined;
+    if (file !== undefined) query += `&${ENTRY_KEY}=${encodeURIComponent(file)}`;
+    return query;
+  }
+
+  /**
+   * The query is the key of the payload (see `onPayloadReleased`): no URL is fetched.
+   * @param {string} query
+   * @override
+   */
+  patchUrl(query) {
+    return query;
+  }
+
+  /**
+   * Pulls the payload of `query` from the transport and evaluates it. A `Reload` answer means
+   * this runner cannot be served any more (for example the engine restarted): the host creates
+   * a new runner.
+   * @param {string} url the query, from `patchUrl`
+   * @override
+   */
+  async importPatch(url) {
+    const params = new URLSearchParams(url);
+    const file = params.get(ENTRY_KEY);
+    let response;
+    if (file === null) {
+      response = await this.transport.renderPatch(url);
+    } else {
+      params.delete(ENTRY_KEY);
+      const entryResponse = await this.transport.renderModuleRunnerEntry(file, params.toString());
+      if (entryResponse.type === 'Patch' && this.epoch === undefined) {
+        this.epoch = entryResponse.epoch;
+      }
+      response = entryResponse;
+    }
+    if (response.type === 'Reload') {
+      this.reloadNeeded(response.reason);
+      return;
+    }
+    await this.evaluatePayload(response.code);
+  }
+
+  /**
+   * Make every bundled module run again on its next import, from the factories the runner holds.
+   * Externals stay loaded.
+   */
+  reset() {
+    for (const id of [...this.moduleCache.keys()]) {
+      if (!this.externals.has(id)) this.removeModuleCache(id);
+    }
+  }
+
+  /**
+   * A payload is a script: `await __rolldown_runtime__.loadExternal(...)` lines and
+   * `registerFactory` registrations, run once. A browser imports it as an ES module, so it runs in
+   * strict mode here too.
+   * @param {string} code
+   * @param {string} [filename]
+   */
+  evaluatePayload(code, filename = 'rolldown-module-runner-payload.js') {
+    const fn = vm.runInThisContext(`(async function (__rolldown_runtime__) {'use strict';${code}\n})`, {
+      filename: nodePath.join(this.root, filename),
+      importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+    });
+    return fn(this);
+  }
+
+  /**
+   * Load an external before the factories that read it run, and register it under its id.
+   * @param {string} id
+   */
+  async loadExternal(id) {
+    if (this.externals.has(id)) return;
+    let loading = this.#loadingExternals.get(id);
+    if (!loading) {
+      loading = this.importNative(id).then((namespace) => {
+        this.externals.set(id, namespace);
+        this.#loadingExternals.delete(id);
+      });
+      this.#loadingExternals.set(id, loading);
+    }
+    await loading;
+  }
+
+  /**
+   * `import('<external>')` in a bundled module.
+   * @param {string} id
+   */
+  async importExternal(id) {
+    await this.loadExternal(id);
+    this.initModule(id);
+    return this.loadExports(id);
+  }
+
+  /**
+   * The bodies of async factories (modules with top-level await) still running, by id.
+   * @type {Map<string, Promise<unknown>>}
+   */
+  evaluating = new Map();
+
+  /**
+   * Like `DevRuntime#initModule`, and externals are registered on first use from the namespace
+   * that `loadExternal` loaded. The promise of an async factory is kept in `evaluating`.
+   * @param {string} id
+   * @override
+   */
+  initModule(id) {
+    if (this.moduleCache.has(id)) return this.loadExports(id);
+    const factory = this.factories.get(id);
+    if (!factory && this.externals.has(id)) {
+      this.registerModule(id, { exports: this.externals.get(id) });
+      return this.loadExports(id);
+    }
+    if (!factory) return super.initModule(id);
+    // As `DevRuntime#initModule`: the payload stays in use while a module it ran is cached.
+    this.setPayloadOf(this.modulePayloads, id, this.factoryPayloads.get(id));
+    const result = /** @type {unknown} */ (factory(id));
+    if (result instanceof Promise) {
+      const done = result.finally(() => this.evaluating.delete(id));
+      this.evaluating.set(id, done);
+    }
+    return this.loadExports(id);
+  }
+
+  /**
+   * How an external is loaded. Override to resolve another way (for example with the test
+   * runner's own rules).
+   * @param {string} id
+   */
+  importNative(id) {
+    if (nodePath.isAbsolute(id)) return import(pathToFileURL(id).href);
+    // ESM resolution (`import` conditions) from the root, like an `import` in a file there.
+    this.#importFromRoot ??= vm.runInThisContext('(id) => import(id)', {
+      filename: nodePath.join(this.root, '__rolldown_module_runner__.js'),
+      importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+    });
+    return /** @type {(id: string) => Promise<any>} */ (this.#importFromRoot)(id);
+  }
+
+  /**
+   * `import.meta` of the module with this stable id.
+   * @param {string} id
+   */
+  importMeta(id) {
+    let meta = this.#importMetas.get(id);
+    if (!meta) {
+      const filename = nodePath.resolve(this.root, id);
+      const url = pathToFileURL(filename).href;
+      meta = this.createImportMeta(id, { url, filename, dirname: nodePath.dirname(filename) });
+      this.#importMetas.set(id, meta);
+    }
+    return meta;
+  }
+
+  /**
+   * Override to add properties (for example `env`).
+   * @param {string} _id
+   * @param {{ url: string, filename: string, dirname: string }} base
+   * @returns {object}
+   */
+  createImportMeta(_id, base) {
+    return {
+      ...base,
+      /** @param {string} specifier */
+      resolve: (specifier) => pathToFileURL(createRequire(base.filename).resolve(specifier)).href,
+    };
+  }
+}

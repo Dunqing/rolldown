@@ -16,4 +16,8 @@ pub struct DevModeOptions {
   pub lazy: Option<bool>,
   /// Call the `hotUpdate` plugin hook. Off by default. The `hotUpdate` dev option also turns it on.
   pub hot_update: Option<bool>,
+  /// Render payloads for a module runner on a server runtime instead of a browser: externals
+  /// load through `__rolldown_runtime__.loadExternal` and the registry, and `import.meta` is
+  /// created per module. See internal-docs/module-runner/design.md.
+  pub module_runner: Option<bool>,
 }

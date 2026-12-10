@@ -126,11 +126,17 @@ pub struct BindingExperimentalDevModeOptions {
   pub implement: String,
   pub lazy: Option<bool>,
   pub hot_update: Option<bool>,
+  pub module_runner: Option<bool>,
 }
 
 impl From<BindingExperimentalDevModeOptions> for rolldown_common::DevModeOptions {
   fn from(value: BindingExperimentalDevModeOptions) -> Self {
-    Self { implement: Some(value.implement), lazy: value.lazy, hot_update: value.hot_update }
+    Self {
+      implement: Some(value.implement),
+      lazy: value.lazy,
+      hot_update: value.hot_update,
+      module_runner: value.module_runner,
+    }
   }
 }
 

@@ -142,6 +142,16 @@ impl Bundler {
     hmr_stage.render_patch(have, lazy_ctx.as_ref(), merged).await
   }
 
+  /// Whether the graph of the last successful scan holds the normal module `module_id`.
+  pub fn has_normal_module(&self, module_id: &str) -> bool {
+    let Some(snapshot) = self.cache.snapshot() else { return false };
+    self
+      .cache
+      .module_id_to_idx
+      .get(module_id)
+      .is_some_and(|state| snapshot.module_table.modules[state.idx()].is_normal())
+  }
+
   /// Starts a new session with `epoch`. Call it before the first build.
   pub fn set_hmr_epoch(&mut self, epoch: u32) {
     *self.bundle_factory.hmr_session.lock() = HmrSession::new(epoch);

@@ -35,6 +35,9 @@ pub struct HmrAstFinalizer<'me, 'ast> {
   pub modules: &'me IndexModules,
   pub module: &'me NormalModule,
   pub use_pife_for_module_wrappers: bool,
+  /// `experimental.devMode.moduleRunner`: externals go through the runtime registry and
+  /// `import.meta` is created per module. See internal-docs/module-runner/design.md.
+  pub module_runner: bool,
 
   // --- Internal state
   /// For
@@ -372,9 +375,102 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
   fn record_importee_binding(&mut self, importee: &Module, binding_name: &str, span: Span) {
     match importee {
       Module::Normal(importee) => self.create_load_exports_call_stmt(importee, binding_name, span),
+      Module::External(importee) if self.module_runner => {
+        self.create_load_external_stmts(importee, binding_name, span);
+      }
       Module::External(importee) => {
         self.create_static_import_stmt_from_external_module(importee, binding_name, span);
       }
+    }
+  }
+
+  /// Module runner mode: an external is loaded by the runtime before the payload's factories
+  /// run (`await __rolldown_runtime__.loadExternal(id)` at the payload top level), and the
+  /// factory reads it from the registry like any other module, at the position of its import.
+  /// So a runner can replace an external (a mock) the same way it replaces a bundled module.
+  fn create_load_external_stmts(
+    &mut self,
+    importee: &ExternalModule,
+    binding_name: &str,
+    span: Span,
+  ) {
+    if self.generated_load_exports_stmts.contains_key(&importee.idx) {
+      return;
+    }
+    let id = importee.id.as_str();
+    // var [binding_name] = __rolldown_runtime__.loadExports(id);
+    let call_expr = Expression::new_call_with_arg(
+      Expression::new_member_access_expr("__rolldown_runtime__", "loadExports", self),
+      ast::Expression::new_string_literal(SPAN, Str::from_str_in(id, self), None, self),
+      false,
+      self,
+    );
+    let stmt = Statement::new_variable_declaration(
+      span,
+      ast::VariableDeclarationKind::Var,
+      [ast::VariableDeclarator::new(
+        SPAN,
+        ast::BindingPattern::new_binding_identifier(
+          SPAN,
+          Str::from_str_in(binding_name, self),
+          self,
+        ),
+        None,
+        Some(call_expr),
+        false,
+        self,
+      )],
+      false,
+      self,
+    );
+    self.generated_load_exports_stmts.insert(importee.idx, stmt);
+    if !self.generated_static_import_stmts_from_external.contains_key(&importee.idx) {
+      let preload = self.make_runtime_call_with_id("loadExternal", id);
+      let preload = ast::Expression::new_await_expression(SPAN, preload, self);
+      self
+        .generated_static_import_stmts_from_external
+        .insert(importee.idx, ast::Statement::new_expression_statement(SPAN, preload, self));
+    }
+  }
+
+  /// `__rolldown_runtime__.<method>("<id>")`
+  pub fn make_runtime_call_with_id(&self, method: &str, id: &str) -> ast::Expression<'ast> {
+    Expression::new_call_with_arg(
+      Expression::new_member_access_expr("__rolldown_runtime__", method, self),
+      ast::Expression::new_string_literal(SPAN, Str::from_str_in(id, self), None, self),
+      false,
+      self,
+    )
+  }
+
+  /// The id the runtime registry knows a module by: the stable id of a bundled module, and in
+  /// module runner mode the id of an external (what `loadExternal` loaded).
+  pub fn registry_id<'a>(&self, module: &'a Module) -> &'a str {
+    match module {
+      Module::External(ext) if self.module_runner => ext.id.as_str(),
+      _ => module.stable_id().as_ref(),
+    }
+  }
+
+  /// Module runner mode: `import.meta` of this module, created by the runtime from the
+  /// module id. `import.meta.hot` keeps its own rewrite.
+  pub fn rewrite_import_meta_for_module_runner(&self, expr: &mut ast::Expression<'ast>) {
+    if !self.module_runner {
+      return;
+    }
+    if expr.is_import_meta() {
+      *expr = ast::Expression::new_call_expression(
+        SPAN,
+        Expression::new_member_access_expr("__rolldown_runtime__", "importMeta", self),
+        None,
+        [ast::Argument::from(Expression::new_id_ref_expr(
+          SPAN,
+          crate::hmr::utils::MODULE_ID_PARAM_FOR_HMR,
+          self,
+        ))],
+        false,
+        self,
+      );
     }
   }
 
@@ -466,6 +562,9 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
           self.module.interop(importee),
           self,
         )
+      }
+      Module::External(ext) if self.module_runner => {
+        self.make_runtime_call_with_id("loadExports", ext.id.as_str())
       }
       Module::External(_) => Expression::new_id_ref_expr(
         SPAN,
@@ -562,9 +661,16 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
       return;
     };
 
-    let Module::Normal(importee) = &self.modules[importee_idx] else {
+    let importee = match &self.modules[importee_idx] {
+      Module::Normal(importee) => importee,
+      // Module runner mode: `import('<external>')` -> `__rolldown_runtime__.importExternal(id)`,
+      // so a runner resolves and can replace it.
+      Module::External(ext) if self.module_runner => {
+        *it = self.make_runtime_call_with_id("importExternal", ext.id.as_str());
+        return;
+      }
       // Not a normal module, skip
-      return;
+      Module::External(_) => return,
     };
 
     let is_node_mode = self.module.should_consider_node_esm_spec_for_dynamic_import();
@@ -760,7 +866,7 @@ impl<'ast> HmrAstFinalizer<'_, 'ast> {
       Expression::new_member_access_expr("__rolldown_runtime__", "initModule", self),
       ast::Expression::new_string_literal(
         SPAN,
-        Str::from_str_in(module.stable_id(), self),
+        Str::from_str_in(self.registry_id(module), self),
         None,
         self,
       ),

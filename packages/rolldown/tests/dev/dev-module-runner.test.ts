@@ -1,0 +1,242 @@
+import { getDevWatchOptionsForCi } from '@rolldown/test-dev-server';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { dev } from 'rolldown/experimental';
+import { expect, test, vi } from 'vitest';
+
+const TEST_TIMEOUT = 60_000;
+
+// `experimental.devMode.moduleRunner` + `rolldown/experimental/module-runner`.
+// See internal-docs/module-runner/design.md.
+
+function writeFixture(files: Record<string, string>) {
+  const dir = path.join(
+    import.meta.dirname,
+    'temp',
+    `dev-module-runner-${crypto.randomUUID().slice(0, 8)}`,
+  );
+  for (const [name, code] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, name), code);
+  }
+  return dir;
+}
+
+async function setup(
+  files: Record<string, string>,
+  entries: string[],
+  onFinished: any,
+  devMode: Record<string, boolean> = {},
+) {
+  const updates: any[] = [];
+  const dir = writeFixture({
+    ...files,
+    // The runner imports these files through lazy boundaries, so the build must see them.
+    'entry.js': entries.map((e) => `import('./${e}');`).join('\n'),
+  });
+  const engine = await dev(
+    {
+      input: path.join(dir, 'entry.js'),
+      cwd: dir,
+      platform: 'node',
+      experimental: { devMode: { lazy: true, moduleRunner: true, ...devMode } },
+    },
+    { dir: path.join(dir, 'dist') },
+    {
+      watch: getDevWatchOptionsForCi(),
+      onHmrUpdates(result) {
+        if (!(result instanceof Error)) updates.push(result.update);
+      },
+    },
+  );
+  onFinished(async () => {
+    await engine.close();
+    if (!process.env.CI) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await engine.run();
+  const { ModuleRunner } = await import('rolldown/experimental/module-runner');
+  const payloads: string[] = [];
+  // The engine is the transport; this one also records the payloads.
+  const transport = {
+    async renderPatch(query: string) {
+      const out = await engine.renderPatch(query);
+      if (out.type === 'Patch') payloads.push(out.code);
+      return out;
+    },
+    async renderModuleRunnerEntry(file: string, query: string) {
+      const out = await engine.renderModuleRunnerEntry(file, query);
+      if (out.type === 'Patch') payloads.push(out.code);
+      return out;
+    },
+  };
+  return { dir, engine, ModuleRunner, transport, payloads, updates };
+}
+
+test(
+  'one payload per graph, per-module import.meta, externals through the registry, reset',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const { dir, ModuleRunner, transport, payloads } = await setup(
+      {
+        'a.test.js': `
+          import { greet } from './greet.js';
+          import { url, dirname } from './nested/meta.js';
+          import { runs } from './counter.js';
+          import { basename } from 'node:path';
+          export default { greeting: greet('a'), url, dirname, runs, base: basename('/x/y.js') };
+        `,
+        'b.test.js': `
+          import { greet } from './greet.js';
+          export default greet('b');
+        `,
+        'greet.js': `export const greet = (n) => 'hello ' + n;`,
+        'counter.js': `globalThis.__counterRuns = (globalThis.__counterRuns ?? 0) + 1; export const runs = globalThis.__counterRuns;`,
+        'nested/meta.js': `export const url = import.meta.url; export const dirname = import.meta.dirname;`,
+      },
+      ['a.test.js', 'b.test.js'],
+      onTestFinished,
+    );
+    (globalThis as any).__counterRuns = 0;
+    const runner = new ModuleRunner({ transport, root: dir });
+
+    const a = (await runner.import(path.join(dir, 'a.test.js'))).default;
+    expect(a.greeting).toBe('hello a');
+    // import.meta is the module's own, not the payload's.
+    expect(a.url).toBe(pathToFileURL(path.join(dir, 'nested/meta.js')).href);
+    expect(a.dirname).toBe(path.join(dir, 'nested'));
+    expect(a.base).toBe('y.js');
+    expect(a.runs).toBe(1);
+
+    // One payload carries the whole static graph; externals load through the runtime.
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0]).toMatch(/registerFactory\("greet\.js"/);
+    expect(payloads[0]).toMatch(/registerFactory\("nested\/meta\.js"/);
+    expect(payloads[0]).toContain('await __rolldown_runtime__.loadExternal("node:path")');
+    expect(payloads[0]).not.toMatch(/import \* as/);
+    expect(payloads[0]).not.toContain('import.meta');
+
+    // A second graph leaves out what this runner holds.
+    expect((await runner.import(path.join(dir, 'b.test.js'))).default).toBe('hello b');
+    expect(payloads).toHaveLength(2);
+    expect(payloads[1]).toMatch(/registerFactory\("b\.test\.js"/);
+    expect(payloads[1]).not.toMatch(/registerFactory\("greet\.js"/);
+
+    // reset(): modules run again, from the factories the runner holds, without the server.
+    runner.reset();
+    const again = (await runner.import(path.join(dir, 'a.test.js'))).default;
+    expect(again.runs).toBe(2);
+    expect(payloads).toHaveLength(2);
+  },
+);
+
+test(
+  'a runner subclass mocks a bundled module and a builtin, with importActual',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const { dir, ModuleRunner, transport, payloads } = await setup(
+      {
+        // The shape Vitest's mock hoisting produces: mocks first, then the imports as
+        // `await import()`, so the mocks are registered before the modules run.
+        'mocked.test.js': `
+          __mock('greet.js', () => ({ greet: (n) => 'mocked ' + n }));
+          __mock('node:fs', () => ({ existsSync: () => 'fake' }));
+          const { useBoth } = await import('./uses.js');
+          const actual = __importActual('greet.js');
+          export default { ...useBoth(), actual: actual.greet('x') };
+        `,
+        'uses.js': `
+          import { greet } from './greet.js';
+          import { existsSync } from 'node:fs';
+          export const useBoth = () => ({ greeting: greet('m'), exists: existsSync('/') });
+        `,
+        'greet.js': `export const greet = (n) => 'hello ' + n;`,
+      },
+      ['mocked.test.js'],
+      onTestFinished,
+    );
+
+    class MockingRunner extends ModuleRunner {
+      mocks = new Map<string, () => any>();
+      override initModule(id: string) {
+        const mock = this.mocks.get(id);
+        if (mock && !this.moduleCache.has(id)) this.registerModule(id, { exports: mock() });
+        return super.initModule(id);
+      }
+      importActual(id: string) {
+        const actualId = `${id}?actual`;
+        if (!this.moduleCache.has(actualId)) {
+          const factory = this.factories.get(id);
+          if (factory) factory(actualId);
+          else this.registerModule(actualId, { exports: this.externals.get(id) });
+        }
+        return this.loadExports(actualId);
+      }
+    }
+    const runner = new MockingRunner({ transport, root: dir });
+    (globalThis as any).__mock = (id: string, factory: () => any) => runner.mocks.set(id, factory);
+    (globalThis as any).__importActual = (id: string) => runner.importActual(id);
+    onTestFinished(() => {
+      delete (globalThis as any).__mock;
+      delete (globalThis as any).__importActual;
+    });
+
+    const out = (await runner.import(path.join(dir, 'mocked.test.js'))).default;
+    expect(out).toEqual({ greeting: 'mocked m', exists: 'fake', actual: 'hello x' });
+    // The test file's `await import()` is a lazy boundary: a second payload.
+    expect(payloads).toHaveLength(2);
+  },
+);
+
+test(
+  'an edit reaches the runner through the push it forwards',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const { dir, ModuleRunner, transport, payloads, updates } = await setup(
+      {
+        'a.test.js': `import { greet } from './greet.js'; export default greet('a');`,
+        'greet.js': `export const greet = (n) => 'hello ' + n;`,
+      },
+      ['a.test.js'],
+      onTestFinished,
+    );
+    const runner = new ModuleRunner({ transport, root: dir });
+    const file = path.join(dir, 'a.test.js');
+    expect((await runner.import(file)).default).toBe('hello a');
+
+    fs.writeFileSync(path.join(dir, 'greet.js'), `export const greet = (n) => 'bye ' + n;`);
+    await vi.waitFor(() => expect(updates.some((u) => u.type === 'Changed')).toBe(true), {
+      timeout: 10_000,
+    });
+    const update = updates.find((u) => u.type === 'Changed');
+    expect(update.staleIds).toContain('greet.js');
+    // The host forwards the push like to any client: the old factory is dropped.
+    runner.markStale(update.staleIds, update.gen);
+    runner.reset();
+    expect((await runner.import(file)).default).toBe('bye a');
+    // The pull carries only the module the runner lacks.
+    expect(payloads).toHaveLength(2);
+    expect(payloads[1]).toMatch(/registerFactory\("greet\.js"/);
+    expect(payloads[1]).not.toMatch(/registerFactory\("a\.test\.js"/);
+  },
+);
+
+test(
+  'the path entry serves only modules of the graph, and only to a module runner engine',
+  { timeout: TEST_TIMEOUT },
+  async ({ onTestFinished }) => {
+    const files = {
+      'a.test.js': `export default 1;`,
+      'outside.js': `export default 2;`,
+    };
+    const { dir, engine } = await setup(files, ['a.test.js'], onTestFinished);
+    await expect(engine.renderModuleRunnerEntry(path.join(dir, 'outside.js'), '')).rejects.toThrow(
+      /is not in the module graph/,
+    );
+    const plain = await setup(files, ['a.test.js'], onTestFinished, { moduleRunner: false });
+    await expect(
+      plain.engine.renderModuleRunnerEntry(path.join(plain.dir, 'a.test.js'), ''),
+    ).rejects.toThrow(/needs `experimental.devMode.moduleRunner: true`/);
+  },
+);

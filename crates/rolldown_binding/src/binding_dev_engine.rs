@@ -246,6 +246,39 @@ impl BindingDevEngine {
     })
   }
 
+  /// Answers the pull of a module runner (`experimental.devMode.moduleRunner`) that imports
+  /// `file`, an absolute path: `renderPatch` with the file's module as a lazy root. For the host
+  /// only, never for a client request: the file must be in the module graph, but the engine reads
+  /// the path the caller passes. `query` is the runner's have-set; a runner that does not know the
+  /// epoch yet leaves out `s`, and the answer gives it.
+  #[napi]
+  pub fn render_module_runner_entry<'env>(
+    &self,
+    env: &'env Env,
+    file: String,
+    query: String,
+  ) -> napi::Result<PromiseRaw<'env, BindingResult<BindingModuleRunnerEntryResponse>>> {
+    let inner = Arc::clone(&self.inner);
+    let cwd = Arc::<Path>::clone(&self.cwd);
+    spawn_boxed_future(env, async move {
+      Ok(match inner.render_module_runner_entry(&file, &query).await {
+        Ok((HmrPullResponse::Payload(patch), epoch)) => {
+          Either::B(BindingModuleRunnerEntryResponse::Patch {
+            code: patch.code,
+            sourcemap: patch.sourcemap,
+            epoch,
+          })
+        }
+        Ok((HmrPullResponse::Reload { reason }, _)) => {
+          Either::B(BindingModuleRunnerEntryResponse::Reload { reason })
+        }
+        Err(errors) => Either::A(BindingErrors::new(
+          errors.iter().map(|diagnostic| to_binding_error(diagnostic, cwd.to_path_buf())).collect(),
+        )),
+      })
+    })
+  }
+
   #[napi(ts_return_type = "Promise<void>")]
   pub fn close<'env>(&self, env: &'env Env) -> napi::Result<PromiseRaw<'env, ()>> {
     let inner = Arc::clone(&self.inner);
@@ -289,6 +322,19 @@ pub enum BindingPatchResponse {
   },
   /// The client must reload: it belongs to another engine, its generation is too old to catch
   /// up, or the query is bad.
+  Reload {
+    reason: String,
+  },
+}
+
+/// `BindingPatchResponse` with the engine's epoch, for `renderModuleRunnerEntry`.
+#[napi(discriminant = "type", object_from_js = false)]
+pub enum BindingModuleRunnerEntryResponse {
+  Patch {
+    code: String,
+    sourcemap: Option<String>,
+    epoch: u32,
+  },
   Reload {
     reason: String,
   },

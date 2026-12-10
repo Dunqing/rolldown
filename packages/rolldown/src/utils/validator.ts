@@ -664,6 +664,7 @@ function createSchemas() {
       skipCommonRuntimeInjection: v.optional(v.boolean()),
       lazy: v.optional(v.boolean()),
       hotUpdate: v.optional(v.boolean()),
+      moduleRunner: v.optional(v.boolean()),
     }),
   ]);
   isTypeTrue<IsSchemaSubType<typeof DevModeSchema, DevModeOptions>>();

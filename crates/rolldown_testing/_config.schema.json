@@ -1120,6 +1120,13 @@
             "boolean",
             "null"
           ]
+        },
+        "moduleRunner": {
+          "description": "Render payloads for a module runner on a server runtime instead of a browser: externals\nload through `__rolldown_runtime__.loadExternal` and the registry, and `import.meta` is\ncreated per module. See internal-docs/module-runner/design.md.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "additionalProperties": false

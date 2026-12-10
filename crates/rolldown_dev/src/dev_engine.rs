@@ -323,16 +323,74 @@ impl DevEngine {
   /// update.
   /// See internal-docs/lazy-compilation/design.md ("Repeat Visits").
   pub async fn render_patch(&self, query: &str) -> BuildResult<HmrPullResponse<HmrPatch>> {
+    self.render_pull(query, None).await.map(|(response, _)| response)
+  }
+
+  /// Answers the pull of a module runner (`experimental.devMode.moduleRunner`) that imports
+  /// `file`, an absolute path, like `render_patch` with the module as a lazy root (`l`). Only the
+  /// host calls this, in process: a client request never reaches it, so the security gate of
+  /// `render_patch` (a request names only module numbers the session gave out) still holds. The
+  /// module must be in the graph, as a lazy route (an `import()` of it) or as a module.
+  ///
+  /// A runner that does not know the epoch yet leaves out `s`. It then holds no module numbers,
+  /// and the query is read as of this engine's epoch. Returns the epoch with the answer.
+  /// See internal-docs/module-runner/design.md.
+  pub async fn render_module_runner_entry(
+    &self,
+    file: &str,
+    query: &str,
+  ) -> BuildResult<(HmrPullResponse<HmrPatch>, u32)> {
+    let module_runner = self
+      .bundler
+      .lock()
+      .await
+      .options()
+      .experimental
+      .dev_mode
+      .as_ref()
+      .is_some_and(|dev_mode| dev_mode.module_runner == Some(true));
+    if !module_runner {
+      return Err(
+        vec![
+          anyhow::anyhow!(
+            "`renderModuleRunnerEntry` needs `experimental.devMode.moduleRunner: true`"
+          )
+          .into(),
+        ]
+        .into(),
+      );
+    }
+    self.render_pull(query, Some(file)).await
+  }
+
+  /// `render_patch`, and with `entry` the pull of a module runner (`render_module_runner_entry`).
+  async fn render_pull(
+    &self,
+    query: &str,
+    entry: Option<&str>,
+  ) -> BuildResult<(HmrPullResponse<HmrPatch>, u32)> {
     self.create_error_if_closed()?;
     self.dev_context.pull_requests.fetch_add(1, Ordering::Relaxed);
     let mut bundler = self.bundler.lock().await;
+    let epoch = bundler.hmr_session().lock().epoch();
+    let with_epoch;
+    let query = if entry.is_some() && !query.split('&').any(|pair| pair.starts_with("s=")) {
+      with_epoch = format!("s={epoch}&{query}");
+      with_epoch.as_str()
+    } else {
+      query
+    };
     // The reload check comes before the lost update: a recovery that started, even one whose
     // full build failed, makes every older client too old. So only the first pull of each lost
     // update queues a task, and a failed full build is not retried on every pull.
-    let have = match self.pull_have(&bundler, query) {
+    let mut have = match self.pull_have(&bundler, query) {
       Ok(have) => have,
-      Err(reason) => return Ok(HmrPullResponse::Reload { reason }),
+      Err(reason) => return Ok((HmrPullResponse::Reload { reason }, epoch)),
     };
+    if let Some(file) = entry {
+      let num = module_runner_entry_num(&bundler, file)?;
+      have.lazy = rolldown_common::HmrNumSet::from_nums(have.lazy.iter().chain([num]));
+    }
     // The graph holds an edit that no stamp records, so a payload could mix it with modules
     // that the client already ran. Reload instead, and start the task that reloads every
     // client onto a full build. This does not loop: Vite sends the reload only after a
@@ -341,12 +399,15 @@ impl DevEngine {
     if have.lazy.is_empty() && bundler.has_lost_hmr_update() {
       drop(bundler);
       let _ = self.coordinator_sender.unbounded_send(CoordinatorMsg::RecoverLostHmrUpdate);
-      return Ok(HmrPullResponse::Reload { reason: "an earlier hot update failed".to_owned() });
+      return Ok((
+        HmrPullResponse::Reload { reason: "an earlier hot update failed".to_owned() },
+        epoch,
+      ));
     }
     let mut merged = false;
     let mut result = bundler.render_patch(&have, &mut merged).await;
     if have.lazy.is_empty() || matches!(result, Ok(HmrPullResponse::Reload { .. })) {
-      return result;
+      return result.map(|response| (response, epoch));
     }
 
     let options = Arc::clone(bundler.options());
@@ -390,7 +451,7 @@ impl DevEngine {
     if result.is_ok() || merged || recover_lost_update {
       self.notify_lazy_compiled(watch_files, recover_lost_update).await;
     }
-    result
+    result.map(|response| (response, epoch))
   }
 
   /// Tells the coordinator that a lazy pull ran. The coordinator always watches `watch_files`,
@@ -558,6 +619,27 @@ fn random_epoch() -> u32 {
   let hash = std::collections::hash_map::RandomState::new().hash_one(now);
   // The default session has epoch 0, so never pick it.
   u32::try_from(hash >> 32).expect("the high half of a u64 fits in a u32").max(1)
+}
+
+/// The session number of the module of `file`, a module runner's entry. The module must be in
+/// the graph, as a lazy route (its proxy) or as a module, so the host cannot make the engine load
+/// a file that the build never reached. See internal-docs/module-runner/design.md.
+fn module_runner_entry_num(bundler: &Bundler, file: &str) -> BuildResult<u32> {
+  let stable_id =
+    ArcStr::from(rolldown_utils::stabilize_id::stabilize_id(file, &bundler.options().cwd));
+  let proxy_id = format!("{file}?rolldown-lazy=1");
+  if !bundler.has_normal_module(file) && !bundler.has_normal_module(&proxy_id) {
+    return Err(
+      vec![
+        anyhow::anyhow!(
+          "`{file}` is not in the module graph. A module runner imports modules that an entry reaches, for example with `import()`."
+        )
+        .into(),
+      ]
+      .into(),
+    );
+  }
+  Ok(bundler.hmr_session().lock().assign_num(&stable_id))
 }
 
 #[cfg(test)]

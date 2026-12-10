@@ -1829,6 +1829,14 @@ export declare class BindingDevEngine {
    * such as a lazy route that does not compile, come back as `BindingErrors`.
    */
   renderPatch(query: string): Promise<BindingResult<BindingPatchResponse>>
+  /**
+   * Answers the pull of a module runner (`experimental.devMode.moduleRunner`) that imports
+   * `file`, an absolute path: `renderPatch` with the file's module as a lazy root. For the host
+   * only, never for a client request: the file must be in the module graph, but the engine reads
+   * the path the caller passes. `query` is the runner's have-set; a runner that does not know the
+   * epoch yet leaves out `s`, and the answer gives it.
+   */
+  renderModuleRunnerEntry(file: string, query: string): Promise<BindingResult<BindingModuleRunnerEntryResponse>>
   close(): Promise<void>
   /**
    * Same data the plugin-context `getModuleInfo` returns, readable from the engine
@@ -2644,6 +2652,7 @@ export interface BindingExperimentalDevModeOptions {
   implement: string
   lazy?: boolean
   hotUpdate?: boolean
+  moduleRunner?: boolean
 }
 
 export interface BindingExperimentalOptions {
@@ -3039,6 +3048,11 @@ export interface BindingModuleMetaEntry {
   /** The JSON text of the value. Not set for `undefined`, which has no JSON text. */
   json?: string
 }
+
+/** `BindingPatchResponse` with the engine's epoch, for `renderModuleRunnerEntry`. */
+export type BindingModuleRunnerEntryResponse =
+  | { type: 'Patch'; code: string; sourcemap?: string; epoch: number }
+  | { type: 'Reload'; reason: string }
 
 export interface BindingModules {
   values: Array<BindingRenderedModule>
