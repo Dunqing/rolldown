@@ -1010,11 +1010,12 @@ impl<'a, Fs: FileSystem + Clone + 'static> HmrStage<'a, Fs> {
       .iter()
       .zip(&cached)
       .filter(|(_, cached)| cached.is_none())
-      .map(|(plan, _)| render_input(plan.idx))
+      .map(|(plan, _)| plan.idx)
       .collect::<Vec<_>>()
       .into_par_iter()
-      .map(|input| {
-        let (code, map) = self.render_module_code(input, true);
+      .map(|module_idx| {
+        // Clone the AST on the rayon thread, not serially before the parallel render.
+        let (code, map) = self.render_module_code(render_input(module_idx), true);
         Arc::new(RenderedFactory { code, map })
       })
       .collect::<Vec<_>>();
