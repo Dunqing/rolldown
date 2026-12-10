@@ -226,7 +226,7 @@ impl IntegrationTest {
         },
       ) {
         Ok(engine) => {
-          build_snapshot.cwd = Some(engine.bundler_options().await.cwd.clone());
+          build_snapshot.cwd = Some(engine.bundler_options().cwd.clone());
           engine
         }
         Err(errs) => {
@@ -456,7 +456,7 @@ impl IntegrationTest {
             }
           }
 
-          let bundler_options = dev_engine.bundler_options().await;
+          let bundler_options = dev_engine.bundler_options();
           if let Some(client) = client.take() {
             client.finish().await;
           } else if !execute_output {
@@ -917,7 +917,7 @@ impl IntegrationTest {
     config_name: Option<&str>,
     output_generation: u32,
   ) -> HmrTestClient {
-    let options = dev_engine.bundler_options().await;
+    let options = dev_engine.bundler_options();
     let entry_file_names = options
       .input
       .iter()
